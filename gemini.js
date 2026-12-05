@@ -2,7 +2,7 @@
 
 const fs = require('fs');
 const path = require('path');
-const { isDone, isSuccess } = require('./status');
+const { isDone, isSuccess, isResumable } = require('./status');
 const { redactText } = require('./sources');
 
 // Free of charge on the Gemini free tier; override per-call with --model.
@@ -11,6 +11,10 @@ const { redactText } = require('./sources');
 const DEFAULT_MODEL = process.env.GEMCATCH_MODEL || 'gemini-4-hydrogen';
 
 const THINKING_LEVELS = Object.freeze(['low', 'medium', 'high', 'xhigh', 'minimal']);
+// Unified 1M-token context window ceiling for Long Decode. Values above
+// 65,536 trigger multi-hop generation on the server under background: true.
+const MAX_OUTPUT_TOKENS_LIMIT = 1048576;
+const LONG_DECODE_THRESHOLD = 65536;
 
 // `minimal` exists only on Gemini 3.x, and the thinking guide lists 3.8 Flash
 // as an exception. Thinking levels are a generation_config field, which agent
@@ -27,6 +31,26 @@ function validateThinkingLevel(level, model, agent) {
     throw bad(`--thinking-level minimal is not supported on ${target} (use low, medium, high, or xhigh)`);
   }
   return level;
+}
+
+function validateMaxOutputTokens(n, agent) {
+  if (n === undefined || n === null) return undefined;
+  const bad = (message) => Object.assign(new Error(message), { code: 'BAD_MAX_OUTPUT_TOKENS' });
+  if (agent) {
+    throw bad('--max-output-tokens applies to model runs, not --agent runs (the agent manages its own output budget)');
+  }
+  let num = n;
+  if (typeof n === 'string') {
+    const trimmed = n.trim();
+    if (!/^-?\d+$/.test(trimmed)) {
+      throw bad(`invalid --max-output-tokens '${n}' (must be an integer between 1 and ${MAX_OUTPUT_TOKENS_LIMIT})`);
+    }
+    num = Number(trimmed);
+  }
+  if (typeof num !== 'number' || !Number.isSafeInteger(num) || num < 1 || num > MAX_OUTPUT_TOKENS_LIMIT) {
+    throw bad(`invalid --max-output-tokens '${n}' (must be an integer between 1 and ${MAX_OUTPUT_TOKENS_LIMIT})`);
+  }
+  return num;
 }
 
 // --- agents ---------------------------------------------------------------
@@ -262,9 +286,23 @@ function answerSteps(steps) {
   return Array.isArray(steps) ? steps.filter((s) => !(s && NON_ANSWER_STEP.has(s.type))) : [];
 }
 
-function textFromSteps(steps) {
+// On a model Long Decode run, each 64K hop adds another `model_output` step
+// so all `model_output` steps must be joined in order. On a Deep Research agent
+// run, earlier steps are interim plans and drafts while the finished report is
+// in `interaction.steps[-1]`, so multiHop is disabled when isAgent is set.
+function textFromSteps(steps, opts) {
+  const multiHop = !(opts && opts.multiHop === false);
   const candidates = answerSteps(steps);
   if (!candidates.length) return '';
+  if (multiHop) {
+    const modelSteps = candidates.filter((s) => s.type === 'model_output');
+    if (modelSteps.length) {
+      const acc = [];
+      for (const step of modelSteps) collectText(step, acc);
+      const joined = acc.join('').trim();
+      if (joined) return joined;
+    }
+  }
   const last = collectText(candidates[candidates.length - 1], []).join('\n').trim();
   if (last) return last;
   const acc = [];
@@ -299,11 +337,16 @@ function citationsOf(interaction) {
   return out;
 }
 
-function textOf(interaction) {
+function textOf(interaction, opts) {
+  const isAgent = Boolean((opts && opts.isAgent) || (interaction && interaction.agent));
+  if (isAgent) {
+    const fromSteps = textFromSteps(interaction && interaction.steps, { multiHop: false });
+    if (fromSteps) return fromSteps;
+  }
   if (interaction && typeof interaction.output_text === 'string' && interaction.output_text) {
     return interaction.output_text;
   }
-  return textFromSteps(interaction && interaction.steps);
+  return textFromSteps(interaction && interaction.steps, { multiHop: !isAgent });
 }
 
 // With agent_config.visualization the agent's charts come back as image content
@@ -320,14 +363,15 @@ function imagesOf(interaction) {
   return images;
 }
 
-function shape(r) {
+function shape(r, opts) {
   return {
     interactionId: r.id,
     status: r.status,
-    text: textOf(r),
+    text: textOf(r, opts),
     images: imagesOf(r),
     citations: citationsOf(r),
     usage: r.usage || null,
+    continuationToken: r.continuation_token || null,
     raw: r,
   };
 }
@@ -412,22 +456,33 @@ function restHeaders() {
 
 async function submit(prompt, opts) {
   const o = opts || {};
+  if (o.continuationToken && !o.previousInteractionId) {
+    throw new Error('continuationToken requires previousInteractionId');
+  }
   // `agent` and `model` are mutually exclusive on create: an agent run is sent
   // with `agent` INSTEAD of `model` (the agent picks its own models). `input`
-  // stays a plain string unless files are attached, and `background` stays true
-  // either way -- agents *require* background execution, which gemcatch has
-  // always set.
-  const input = o.attachments && o.attachments.length ? [{ type: 'text', text: prompt }, ...o.attachments] : prompt;
+  // stays a plain string unless files are attached (and is omitted when resuming
+  // from a continuation_token), and `background` stays true either way -- agents
+  // *require* background execution, which gemcatch has always set.
+  const input = o.continuationToken
+    ? undefined
+    : o.attachments && o.attachments.length
+      ? [{ type: 'text', text: prompt }, ...o.attachments]
+      : prompt;
   const body = o.agent
-    ? { agent: o.agent, input, background: true }
-    : { model: o.model || DEFAULT_MODEL, input, background: true };
+    ? { agent: o.agent, ...(input !== undefined ? { input } : {}), background: true }
+    : { model: o.model || DEFAULT_MODEL, ...(input !== undefined ? { input } : {}), background: true };
   if (o.systemInstruction) body.system_instruction = o.systemInstruction;
   // An explicit tools list replaces the agent's defaults, so it is sent only
   // when the user named a source; a plain run leaves the field out entirely.
   if (o.tools) body.tools = o.tools;
-  if (o.thinkingLevel !== undefined && o.thinkingLevel !== null) {
-    validateThinkingLevel(o.thinkingLevel, body.model, o.agent);
-    body.generation_config = { thinking_level: o.thinkingLevel };
+  const maxOutputTokens = validateMaxOutputTokens(o.maxOutputTokens, o.agent);
+  const hasThinking = o.thinkingLevel !== undefined && o.thinkingLevel !== null;
+  if (hasThinking) validateThinkingLevel(o.thinkingLevel, body.model, o.agent);
+  if (hasThinking || maxOutputTokens !== undefined) {
+    body.generation_config = {};
+    if (hasThinking) body.generation_config.thinking_level = o.thinkingLevel;
+    if (maxOutputTokens !== undefined) body.generation_config.max_output_tokens = maxOutputTokens;
   }
   // collaborative_planning is an `agent_config` field, NOT a top-level one, and
   // the docs send the whole block (type + thinking_summaries) with it. Sent only
@@ -443,9 +498,11 @@ async function submit(prompt, opts) {
     }
     if (o.visualization) body.agent_config.visualization = o.visualization;
   }
-  // Continues an earlier interaction server-side: the plan is already in that
-  // conversation, so this turn sends only what changed.
+  // Continues an earlier interaction server-side: the plan or partial decode is
+  // already in that conversation, so this turn sends only what changed (plus
+  // continuation_token when resuming a requires_continuation hop).
   if (o.previousInteractionId) body.previous_interaction_id = o.previousInteractionId;
+  if (o.continuationToken) body.continuation_token = o.continuationToken;
   let r;
   try {
     r = await call(() => {
@@ -460,7 +517,7 @@ async function submit(prompt, opts) {
     err.message = redactText(err.message, o.tools, urls);
     throw err;
   }
-  return shape(r);
+  return shape(r, { isAgent: !!o.agent });
 }
 
 // Google's resumable upload, in its single-request form: start a session, then
@@ -522,7 +579,7 @@ async function upload(filePath, mime) {
   return { uri: file.uri, expiresAt: Date.parse(file.expirationTime) || null };
 }
 
-async function poll(interactionId) {
+async function poll(interactionId, opts) {
   const r = await call(() => {
     const api = sdkInteractions();
     return api
@@ -532,10 +589,10 @@ async function poll(interactionId) {
           headers: restHeaders(),
         });
   });
-  return shape(r);
+  return shape(r, opts);
 }
 
-async function cancel(interactionId) {
+async function cancel(interactionId, opts) {
   const r = await call(() => {
     const api = sdkInteractions();
     return api
@@ -545,7 +602,7 @@ async function cancel(interactionId) {
           headers: restHeaders(),
         });
   });
-  return shape(r);
+  return shape(r, opts);
 }
 
 async function remove(interactionId) {
@@ -563,7 +620,10 @@ async function remove(interactionId) {
 module.exports = {
   DEFAULT_MODEL,
   THINKING_LEVELS,
+  MAX_OUTPUT_TOKENS_LIMIT,
+  LONG_DECODE_THRESHOLD,
   validateThinkingLevel,
+  validateMaxOutputTokens,
   REST_BASE,
   RPM,
   MAX_RETRIES,
@@ -578,6 +638,7 @@ module.exports = {
   remove,
   apiKey,
   textOf,
+  textFromSteps,
   collectText,
   citationsOf,
   // Exported for the suite: the retry policy is behaviour worth pinning.
@@ -585,4 +646,5 @@ module.exports = {
   // Re-exported so callers need only one require.
   isDone,
   isSuccess,
+  isResumable,
 };

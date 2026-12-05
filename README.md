@@ -85,6 +85,7 @@ This week in AI: ...
 | `gemcatch refine <id> "<instruction>"` | Sends an instruction back to a plan and returns a revised plan. |
 | `gemcatch approve <id>` | Approves a plan and submits the research run it describes. |
 | `gemcatch followup <id> "<instruction>"` | Sends a follow-up question on a completed task or report using a model. |
+| `gemcatch continue <id>` | Resumes a paused `requires_continuation` Long Decode task using its `continuation_token`. |
 | `gemcatch list` | All tasks, newest first: id, age, status, prompt. Plan and follow-up chains are indented under their root. |
 | `gemcatch export` | Concatenates finished results, each under its prompt, to stdout or a file (Markdown or JSON). |
 | `gemcatch digest` | Feeds a tag's completed results through one Gemini call into a single summary. |
@@ -101,8 +102,9 @@ Useful flags:
 | Flag | On | Does |
 | --- | --- | --- |
 | `--json` | most commands | Machine-readable output. |
-| `-m, --model <id>` | `research`, `batch`, `followup` | Override the model. |
-| `--thinking-level <level>` | `research`, `batch`, `followup` | Reasoning depth: `low`, `medium`, `high`, `xhigh`. `minimal` works on Gemini 3.x models except 3.8 Flash. |
+| `-m, --model <id>` | `research`, `batch`, `followup`, `continue` | Override the model. |
+| `--thinking-level <level>` | `research`, `batch`, `followup`, `continue` | Reasoning depth: `low`, `medium`, `high`, `xhigh`. `minimal` works on Gemini 3.x models except 3.8 Flash. |
+| `--max-output-tokens <n>` | `research`, `batch`, `followup`, `continue` | Maximum output tokens (`1` to `1048576`). Values over `65536` enable multi-hop Long Decode. |
 | `-a, --agent <id>` | `research`, `batch` | Submit to a [research agent](#research-agents) instead of a model. Mutually exclusive with `--model`. |
 | `--plan` | `research`, `batch` | Ask the agent for a [research plan](#see-the-plan-before-you-pay-for-the-run) first, to refine and approve. Needs `--agent`. |
 | `--attach <path\|url>` | `research`, `batch` | Attach a PDF, Office doc, OpenDocument, CSV or image ([your own data](#research-over-your-own-data)). Repeatable. |
@@ -113,11 +115,11 @@ Useful flags:
 | `--file-search <store>` | `research`, `batch` | Let the agent search a File Search store. Repeatable. Needs `--agent`. |
 | `--no-web` | `research`, `batch` | Drop Google Search and URL Context, so the agent reads only what you gave it. Needs `--agent`. |
 | `--visualize` | `research`, `batch` | Let the agent draw charts; they're saved as image files. Needs `--agent`. |
-| `--yes` | `research`, `batch`, `refine`, `approve` | Confirm the agent cost without asking. Required for `--agent` when stdin is not a TTY. |
+| `--yes` | `research`, `batch`, `refine`, `approve`, `continue` | Confirm the agent cost without asking. Required for `--agent` when stdin is not a TTY. |
 | `-s, --system <text>` | `research`, `batch` | Set a system instruction. |
 | `-f, --file <path>` | `research` | Read the prompt from a file. |
 | `-t, --tag <tag>` | `research`, `batch`, `list` | Label tasks and filter them. |
-| `-w, --watch` | `research`, `batch`, `followup` | Submit and wait, in one command. |
+| `-w, --watch` | `research`, `batch`, `followup`, `continue` | Submit and wait, in one command. (`continue -w` auto-continues further hops.) |
 | `--separator <str>` | `batch` | Split the file on this delimiter line for multi-line prompts. |
 | `-i, --interval <s>` | `watch`, `daemon` | Poll rate in seconds; must be > 0. Default 10s for `watch`, 300s for `daemon`. |
 | `--exit-when-idle` | `daemon` | Stop once nothing is left in flight. |
@@ -126,12 +128,12 @@ Useful flags:
 | `--format <md\|json>` | `export` | Output format. Default `md`. |
 | `-o, --out <file>` | `export` | Write to a file instead of stdout. |
 | `--include-plans` | `export` | Also emit a chain's plan turns, not just its report. |
-| `--dry-run` | `research`, `batch`, `refine`, `approve`, `followup`, `prune` | Show what would go, including the projected agent spend. Submits and deletes nothing. |
+| `--dry-run` | `research`, `batch`, `refine`, `approve`, `followup`, `continue`, `prune` | Show what would go, including the projected agent spend. Submits and deletes nothing. |
 | `--raw` | `get` | Dump the raw interaction JSON. |
 
 IDs are the first 8 characters of a UUID. Any unique prefix works, so `gemcatch get 8f3a` is fine.
 
-Statuses come straight from the API: `in_progress`, `requires_action`, `completed`, `failed`, `cancelled`, `incomplete`, `budget_exceeded`. Plus `pending`, which is local: the row exists but the submit call hasn't returned yet.
+Statuses come straight from the API: `queued`, `in_progress`, `requires_action`, `requires_continuation`, `completed`, `failed`, `cancelled`, `incomplete`, `budget_exceeded`. Plus `pending`, which is local: the row exists but the submit call hasn't returned yet.
 
 ## Recipes
 
@@ -303,6 +305,30 @@ Task 3f9c210e submitted (follows up ab12cd34). Run: gemcatch get 3f9c210e when r
 
 You can override the model or reasoning depth (`gemcatch followup ab12cd34 "..." -m gemini-4-carbon --thinking-level xhigh -w`), and follow-ups inherit the parent's tag, so `list --tag` and `export --tag` keep them with the report. A follow-up is an ordinary model call, billed per token, so there is no spend prompt and `stats` doesn't price it at the agent's band. A plan nobody approved has no report to ask about and is refused, and an interaction the free tier has already dropped gets the 1-day/55-day retention note instead of a bare 404.
 
+### Long outputs: `--max-output-tokens` and `gemcatch continue`
+
+By default, Gemini 4 models stop at 65,536 output tokens (thinking plus answer). Pass `--max-output-tokens` up to `1048576` for [Long Decode](https://ai.google.dev/gemini-api/docs/long-decode). Any limit above `65536` runs multiple 64K hops in the background (`queued` -> `in_progress` -> `completed`), and `gemcatch` joins every `model_output` step into one answer:
+
+```console
+$ gemcatch research "Write a complete, rigorous proof of the prime number theorem." --max-output-tokens 262144 -w
+Note: --max-output-tokens 262144 exceeds 65536 and triggers multi-hop Long Decode (each hop re-prefills prior tokens, discounted 95% by implicit caching).
+Task 9a4b12f0 submitted.
+[00:12:04] 9a4b12f0: queued
+[00:12:14] 9a4b12f0: in_progress
+[00:16:52] 9a4b12f0: completed
+...
+```
+
+If an interaction pauses at a hop limit with `requires_continuation` (or stops `incomplete` with a `continuation_token`), `gemcatch` saves the partial output and the `continuation_token` instead of treating it as a failure. Resume from where it stopped:
+
+```console
+$ gemcatch continue 9a4b12f0 -w
+Task c10f8a21 submitted (continues 9a4b12f0).
+...
+```
+
+`continue` passes `previous_interaction_id` and `continuation_token` with the parent's model, system instruction, and generation settings, and prepends the earlier hops' partial output when the continuation finishes. `--max-output-tokens` applies to model runs only and is refused with `--agent`.
+
 ## Research over your own data
 
 `--attach` and its slicing flags (`--pages`, `--sheet`, `--cells`) work on model runs and `--agent` runs alike. The source-tool and chart flags (`--mcp`, `--file-search`, `--no-web` and `--visualize`) are Deep Research agent features, so those still need `--agent` and stop in one line if passed without it.
@@ -396,7 +422,8 @@ CREATE TABLE tasks (id TEXT PRIMARY KEY, prompt TEXT, interaction_id TEXT,
                     status TEXT DEFAULT 'pending', result TEXT, created_at INTEGER);
 -- plus model, system_instruction, tag, error, usage, updated_at, agent, citations,
 --      collaborative_planning, previous_interaction_id, kind, parent_id,
---      tools_json, attachments_json, visualization, images_json, thinking_level
+--      tools_json, attachments_json, visualization, images_json, thinking_level,
+--      max_output_tokens, continuation_token
 ```
 
 `research` calls `interactions.create({model, input, background: true})` via [`@google/genai`](https://www.npmjs.com/package/@google/genai) and keeps the returned `id`. The polling commands call `interactions.get(id)` and write the status back. Once a task completes, the text is cached in the `result` column — `gemcatch get` then answers from disk without touching the network.
