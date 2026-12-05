@@ -6,10 +6,28 @@ const { isDone, isSuccess } = require('./status');
 const { redactText } = require('./sources');
 
 // Free of charge on the Gemini free tier; override per-call with --model.
-// gemini-3.5-flash-lite went GA on 2026-07-21 (it replaced 3.1 as the
-// low-latency free-tier workhorse in the same release that deprecated the
-// sampling parameters).
-const DEFAULT_MODEL = process.env.GEMCATCH_MODEL || 'gemini-3.5-flash-lite';
+// gemini-4-hydrogen went GA on 2026-11-12 with 1M context, four thinking levels
+// (low, medium, high, xhigh), and native Office/OpenDocument support.
+const DEFAULT_MODEL = process.env.GEMCATCH_MODEL || 'gemini-4-hydrogen';
+
+const THINKING_LEVELS = Object.freeze(['low', 'medium', 'high', 'xhigh', 'minimal']);
+
+// `minimal` exists only on Gemini 3.x, and the thinking guide lists 3.8 Flash
+// as an exception. Thinking levels are a generation_config field, which agent
+// runs do not take.
+function validateThinkingLevel(level, model, agent) {
+  if (level === undefined || level === null) return undefined;
+  const bad = (message) => Object.assign(new Error(message), { code: 'BAD_THINKING_LEVEL' });
+  if (agent) throw bad('--thinking-level applies to model runs, not --agent runs (the agent picks its own models)');
+  if (!THINKING_LEVELS.includes(level)) {
+    throw bad(`invalid --thinking-level '${level}' (choose from: low, medium, high, xhigh, or minimal on 3.x models)`);
+  }
+  const target = model || DEFAULT_MODEL;
+  if (level === 'minimal' && (!/^gemini-3([.-]|$)/i.test(target) || /^gemini-3\.8-flash/i.test(target))) {
+    throw bad(`--thinking-level minimal is not supported on ${target} (use low, medium, high, or xhigh)`);
+  }
+  return level;
+}
 
 // --- agents ---------------------------------------------------------------
 
@@ -320,8 +338,10 @@ let _client;
 
 function sdkClient() {
   // GEMCATCH_FORCE_REST exercises the raw-fetch fallback without uninstalling the
-  // SDK. Checked every call so it always wins over the memo below.
-  if (process.env.GEMCATCH_FORCE_REST === '1') return null;
+  // SDK, and GEMCATCH_BASE_URL routes all endpoints through REST so any custom
+  // proxy/gateway path is honoured verbatim. Checked every call so it always
+  // wins over the memo below.
+  if (process.env.GEMCATCH_FORCE_REST === '1' || process.env.GEMCATCH_BASE_URL) return null;
   if (_client !== undefined) return _client;
   let GoogleGenAI;
   try {
@@ -405,6 +425,10 @@ async function submit(prompt, opts) {
   // An explicit tools list replaces the agent's defaults, so it is sent only
   // when the user named a source; a plain run leaves the field out entirely.
   if (o.tools) body.tools = o.tools;
+  if (o.thinkingLevel !== undefined && o.thinkingLevel !== null) {
+    validateThinkingLevel(o.thinkingLevel, body.model, o.agent);
+    body.generation_config = { thinking_level: o.thinkingLevel };
+  }
   // collaborative_planning is an `agent_config` field, NOT a top-level one, and
   // the docs send the whole block (type + thinking_summaries) with it. Sent only
   // when a plan turn or visualization is involved -- agent_config is optional
@@ -538,6 +562,8 @@ async function remove(interactionId) {
 
 module.exports = {
   DEFAULT_MODEL,
+  THINKING_LEVELS,
+  validateThinkingLevel,
   REST_BASE,
   RPM,
   MAX_RETRIES,

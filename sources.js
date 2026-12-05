@@ -4,9 +4,8 @@ const fs = require('fs');
 const net = require('net');
 const path = require('path');
 
-// What a Deep Research agent reads besides the prompt: the tools it may call
-// (the default web tools, remote MCP servers, File Search stores) and the files
-// attached to the first turn.
+// What a run reads besides the prompt: agent tools (web search, remote MCP
+// servers, File Search stores) and attachments (which work on models and agents).
 
 // With no `tools` field the agent gets these three, and an explicit list is the
 // whole set, so they are listed back in once any source flag is given. Code
@@ -20,6 +19,16 @@ const CODE_TOOL = Object.freeze({ type: 'code_execution' });
 const MIME_BY_EXT = Object.freeze({
   '.pdf': ['document', 'application/pdf'],
   '.csv': ['document', 'text/csv'],
+  '.docx': ['document', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'],
+  '.doc': ['document', 'application/msword'],
+  '.dotx': ['document', 'application/vnd.openxmlformats-officedocument.wordprocessingml.template'],
+  '.odt': ['document', 'application/vnd.oasis.opendocument.text'],
+  '.pptx': ['document', 'application/vnd.openxmlformats-officedocument.presentationml.presentation'],
+  '.ppt': ['document', 'application/vnd.ms-powerpoint'],
+  '.odp': ['document', 'application/vnd.oasis.opendocument.presentation'],
+  '.xlsx': ['document', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'],
+  '.xls': ['document', 'application/vnd.ms-excel'],
+  '.ods': ['document', 'application/vnd.oasis.opendocument.spreadsheet'],
   '.png': ['image', 'image/png'],
   '.jpg': ['image', 'image/jpeg'],
   '.jpeg': ['image', 'image/jpeg'],
@@ -32,21 +41,28 @@ const MIME_BY_EXT = Object.freeze({
 const TYPE_BY_MIME = Object.freeze(
   Object.fromEntries(Object.values(MIME_BY_EXT).map(([type, mime]) => [mime, type]))
 );
+const PAGINATED_MIMES = new Set([
+  'application/pdf',
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  'application/msword',
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.template',
+  'application/vnd.oasis.opendocument.text',
+  'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+  'application/vnd.ms-powerpoint',
+  'application/vnd.oasis.opendocument.presentation',
+]);
+const SPREADSHEET_MIMES = new Set([
+  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  'application/vnd.ms-excel',
+  'application/vnd.oasis.opendocument.spreadsheet',
+]);
 const SUPPORTED = Object.keys(MIME_BY_EXT).join(' ');
 const EXPORT_AS = Object.freeze({
   '.txt': 'PDF',
   '.md': 'PDF',
   '.rtf': 'PDF',
-  '.doc': 'PDF',
-  '.docx': 'PDF',
-  '.odt': 'PDF',
-  '.ppt': 'PDF',
-  '.pptx': 'PDF',
   '.html': 'PDF',
   '.htm': 'PDF',
-  '.xls': 'CSV',
-  '.xlsx': 'CSV',
-  '.ods': 'CSV',
   '.tsv': 'CSV',
 });
 
@@ -328,6 +344,133 @@ function redactText(text, tools, urls) {
 
 // --- attachments ----------------------------------------------------------
 
+const SLICE_FLAGS = [
+  ['pages', '--pages'],
+  ['sheet', '--sheet'],
+  ['cells', '--cells'],
+];
+
+// --pages/--sheet/--cells modify the --attach before them (or the sole --attach
+// when given anywhere on a single-file command). Errors are stored rather than
+// thrown from the parser so resolve() reports them cleanly.
+function attachOptionParsers() {
+  const files = [];
+  const leading = { pages: null, sheet: null, cells: null };
+  const state = { files, leading, error: null };
+  const setSlice = (key, flag) => (value) => {
+    const target = files[files.length - 1] || leading;
+    if (target[key] != null) {
+      state.error = state.error || (files.length ? `${flag} is given twice for ${target.spec}` : `${flag} is given twice`);
+    } else {
+      target[key] = value;
+    }
+    return state;
+  };
+  return {
+    attach: (spec) => {
+      files.push({ spec, pages: null, sheet: null, cells: null });
+      return state;
+    },
+    pages: setSlice('pages', '--pages'),
+    sheet: setSlice('sheet', '--sheet'),
+    cells: setSlice('cells', '--cells'),
+  };
+}
+
+// All four attachment parsers return the shared state, as the MCP ones do.
+function attachState(opts) {
+  return opts.attach || opts.pages || opts.sheet || opts.cells || null;
+}
+
+// The --attach entries with their slices. A slice given before the only
+// --attach applies to it; with several files it must follow the one it means.
+function extractAttachSpecs(opts) {
+  const st = attachState(opts);
+  if (!st) return [];
+  if (st.error) throw fail(st.error);
+  const given = SLICE_FLAGS.filter(([k]) => st.leading[k] != null);
+  if (!st.files.length) {
+    if (given.length) throw fail(`${given[0][1]} needs --attach`);
+    return [];
+  }
+  if (!given.length) return st.files;
+  if (st.files.length > 1) throw fail(`${given[0][1]} applies to the --attach before it (or use it once with a single --attach)`);
+  const only = { ...st.files[0] };
+  for (const [k, flag] of given) {
+    if (only[k] != null) throw fail(`${flag} is given twice for ${only.spec}`);
+    only[k] = st.leading[k];
+  }
+  return [only];
+}
+
+function pageNumber(digits, raw) {
+  const n = Number(digits);
+  if (!Number.isSafeInteger(n) || n < 1) throw fail(`--pages must use 1-indexed positive integers (got '${raw}')`);
+  return n;
+}
+
+function parsePages(raw) {
+  const s = String(raw).trim();
+  const m = /^(?:(\d+)-(\d+)|(\d+)|(\d+)-|-(\d+))$/.exec(s);
+  if (!m) throw fail(`--pages needs <start-end> or <page>, e.g. 1-10 (got '${raw}')`);
+  const start = m[1] || m[3] || m[4];
+  const end = m[2] || m[3] || m[5];
+  const out = {};
+  if (start !== undefined) out.start_page = pageNumber(start, raw);
+  if (end !== undefined) out.end_page = pageNumber(end, raw);
+  if (out.start_page != null && out.end_page != null && out.end_page < out.start_page) {
+    throw fail(`--pages end page (${out.end_page}) must be >= start page (${out.start_page})`);
+  }
+  return out;
+}
+
+function parseSheet(raw) {
+  const s = String(raw).trim();
+  if (!/^\d+$/.test(s)) throw fail(`--sheet must be a positive 1-indexed integer (got '${raw}')`);
+  const idx = Number(s);
+  if (!Number.isSafeInteger(idx) || idx < 1) throw fail(`--sheet must be a positive 1-indexed integer (got '${raw}')`);
+  return idx;
+}
+
+function colNumber(letters) {
+  let n = 0;
+  for (const ch of letters) n = n * 26 + (ch.charCodeAt(0) - 64);
+  return n;
+}
+
+function parseCells(raw) {
+  const s = String(raw).trim().toUpperCase();
+  const m = /^([A-Z]{1,3})([1-9]\d*)(?::([A-Z]{1,3})([1-9]\d*))?$/.exec(s);
+  if (!m) throw fail(`--cells needs an A1 cell or range like A1:Z99 (got '${raw}')`);
+  if (m[3] && (colNumber(m[1]) > colNumber(m[3]) || Number(m[2]) > Number(m[4]))) {
+    throw fail(`--cells range '${raw}' is inverted: start must precede end`);
+  }
+  return s;
+}
+
+function buildProcessing(entry, mime, sourceLabel) {
+  const hasPages = entry.pages != null;
+  const hasSheet = entry.sheet != null;
+  const hasCells = entry.cells != null;
+  if (!hasPages && !hasSheet && !hasCells) return undefined;
+  const extLabel = path.extname(sourceLabel).toLowerCase() || mime;
+  if (hasPages && !PAGINATED_MIMES.has(mime)) {
+    throw fail(`--pages applies only to PDF, Word, or presentation documents, not '${extLabel}'`);
+  }
+  if ((hasSheet || hasCells) && !SPREADSHEET_MIMES.has(mime)) {
+    const flag = hasSheet ? '--sheet' : '--cells';
+    throw fail(`${flag} applies only to spreadsheets (.xlsx, .xls, .ods), not '${extLabel}'`);
+  }
+  const processing = { type: 'static' };
+  if (hasPages) processing.page_options = parsePages(entry.pages);
+  if (hasSheet || hasCells) {
+    processing.spreadsheet_options = {};
+    if (hasSheet) processing.spreadsheet_options.sheet_index = parseSheet(entry.sheet);
+    if (hasCells) processing.spreadsheet_options.visible_cells = parseCells(entry.cells);
+  }
+  return processing;
+}
+
 function typeFromExt(name) {
   return MIME_BY_EXT[path.extname(name).toLowerCase()] || null;
 }
@@ -374,17 +517,22 @@ async function planAttachments(specs, fetchImpl) {
   let inlineTotal = 0;
   let pdfInline = false;
   let spilled = false;
-  for (const spec of specs) {
+  for (const rawEntry of specs) {
+    const entry = typeof rawEntry === 'string' ? { spec: rawEntry } : rawEntry;
+    const spec = entry.spec;
     const isUrl = /^[a-z][a-z0-9+.-]*:\/\//i.test(spec);
     const resolved = isUrl ? spec : path.resolve(spec);
-    const key = !isUrl && process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+    const baseKey = !isUrl && process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+    const sliceKey = `${entry.pages ?? ''}|${entry.sheet ?? ''}|${entry.cells ?? ''}`;
+    const key = `${baseKey}|${sliceKey}`;
     if (seen.has(key)) continue;
     seen.add(key);
     if (/^https:\/\//i.test(spec)) {
       const url = urlOrNull(spec);
       if (!url) throw fail(`--attach ${shownUrl(spec)}: not a URL`);
       const [type, mime] = typeFromExt(url.pathname) || (await sniffUrl(spec, fetchImpl));
-      files.push({ source: spec, type, mime_type: mime, via: 'url' });
+      const processing = buildProcessing(entry, mime, url.pathname);
+      files.push({ source: spec, type, mime_type: mime, via: 'url', ...(processing ? { processing } : {}) });
       continue;
     }
     if (isUrl) throw fail(`--attach ${shownUrl(spec)}: only local files and https URLs are supported`);
@@ -399,6 +547,7 @@ async function planAttachments(specs, fetchImpl) {
     const known = typeFromExt(spec);
     if (!known) throw unsupported(spec);
     const [type, mime] = known;
+    const processing = buildProcessing(entry, mime, spec);
     if (st.size > UPLOAD_LIMIT) throw fail(`--attach ${spec}: ${size(st.size)} is over the Files API's 2 GB per-file limit`);
     const encoded = 4 * Math.ceil(st.size / 3);
     const isPdf = mime === 'application/pdf';
@@ -410,7 +559,15 @@ async function planAttachments(specs, fetchImpl) {
     } else {
       spilled = true;
     }
-    files.push({ source: spec, path: resolved, type, mime_type: mime, via: inline ? 'inline' : 'upload', bytes: st.size });
+    files.push({
+      source: spec,
+      path: resolved,
+      type,
+      mime_type: mime,
+      via: inline ? 'inline' : 'upload',
+      bytes: st.size,
+      ...(processing ? { processing } : {}),
+    });
   }
   return files;
 }
@@ -425,10 +582,12 @@ async function materialize(files, upload, onUpload) {
   for (const a of files) {
     const rec = { source: a.via === 'url' ? shownUrl(a.source) : a.source, type: a.type, mime_type: a.mime_type, via: a.via };
     if (a.bytes != null) rec.bytes = a.bytes;
+    if (a.processing) rec.processing = a.processing;
     // The inline budget was worked out from the size at planning time.
     const changed = () => fail(`--attach ${a.source}: the file changed after it was checked; run again`);
+    const slice = a.processing ? { processing: a.processing } : {};
     if (a.via === 'url') {
-      items.push({ type: a.type, uri: a.source, mime_type: a.mime_type });
+      items.push({ type: a.type, uri: a.source, mime_type: a.mime_type, ...slice });
     } else if (a.via === 'inline') {
       let buf;
       try {
@@ -437,7 +596,7 @@ async function materialize(files, upload, onUpload) {
         throw fail(`--attach ${a.source}: could not read it (${err.message})`);
       }
       if (buf.length !== a.bytes) throw changed();
-      items.push({ type: a.type, data: buf.toString('base64'), mime_type: a.mime_type });
+      items.push({ type: a.type, data: buf.toString('base64'), mime_type: a.mime_type, ...slice });
     } else {
       const now = fs.statSync(a.path, { throwIfNoEntry: false });
       if (!now || now.size !== a.bytes) throw changed();
@@ -445,7 +604,7 @@ async function materialize(files, upload, onUpload) {
       const f = await upload(a.path, a.mime_type);
       rec.uri = f.uri;
       rec.expires_at = f.expiresAt || Date.now() + UPLOAD_TTL_MS;
-      items.push({ type: a.type, uri: f.uri, mime_type: a.mime_type });
+      items.push({ type: a.type, uri: f.uri, mime_type: a.mime_type, ...slice });
     }
     record.push(rec);
   }
@@ -466,15 +625,14 @@ function mcpState(opts) {
   return opts.mcp || opts.mcpName || opts.mcpHeader || opts.mcpAllow || null;
 }
 
-// Every source flag, in the order the one-line "needs --agent" error names them.
-function givenFlags(opts) {
+// Agent-only flags, in the order the one-line "needs --agent" error names them.
+function agentOnlyFlags(opts) {
   const st = mcpState(opts);
   const flags = [];
   if (st && st.servers.length) flags.push('--mcp');
   if (st && st.orphan) flags.push(st.orphan);
   if (opts.fileSearch && opts.fileSearch.length) flags.push('--file-search');
   if (opts.web === false) flags.push('--no-web');
-  if (opts.attach && opts.attach.length) flags.push('--attach');
   if (opts.visualize) flags.push('--visualize');
   return flags;
 }
@@ -496,15 +654,15 @@ function mcpWarnings(tools) {
 // needs: {tools, files, visualization, warnings}. Called before the spend guard,
 // so a bad flag costs nothing and writes nothing.
 async function resolve(opts, agent, fetchImpl) {
-  const flags = givenFlags(opts);
-  if (!flags.length) return { tools: undefined, files: [], visualization: undefined, warnings: [] };
-  if (!agent) {
-    throw fail(`${flags[0]} needs --agent: tools, attachments and visualization are Deep Research agent features (try --agent deep-research)`);
+  const flags = agentOnlyFlags(opts);
+  if (flags.length && !agent) {
+    throw fail(`${flags[0]} needs --agent: tools and visualization are Deep Research agent features (try --agent deep-research)`);
   }
+  const specs = extractAttachSpecs(opts);
+  if (!flags.length && !specs.length) return { tools: undefined, files: [], visualization: undefined, warnings: [] };
   const st = mcpState(opts) || { servers: [], orphan: null };
   if (st.orphan) throw fail(`${st.orphan} applies to the --mcp before it, and there is none`);
   const stores = opts.fileSearch || [];
-  const specs = opts.attach || [];
   if (opts.web === false && !st.servers.length && !stores.length && !specs.length) {
     throw fail('--no-web leaves the agent nothing to read: add --mcp, --file-search or --attach');
   }
@@ -530,8 +688,26 @@ function describeTool(t) {
   return t.type;
 }
 
+function describeSlice(processing) {
+  if (!processing) return [];
+  const parts = [];
+  const p = processing.page_options;
+  if (p) {
+    if (p.start_page != null && p.end_page != null) parts.push(`pages ${p.start_page === p.end_page ? p.start_page : `${p.start_page}-${p.end_page}`}`);
+    else if (p.start_page != null) parts.push(`pages ${p.start_page}-`);
+    else if (p.end_page != null) parts.push(`pages -${p.end_page}`);
+  }
+  const s = processing.spreadsheet_options;
+  if (s) {
+    if (s.sheet_index != null) parts.push(`sheet ${s.sheet_index}`);
+    if (s.visible_cells != null) parts.push(`cells ${s.visible_cells}`);
+  }
+  return parts;
+}
+
 function describeAttachment(a) {
-  return a.via === 'url' ? `${shownUrl(a.source)} (url)` : `${a.source} (${a.via}, ${size(a.bytes)})`;
+  const meta = a.via === 'url' ? ['url'] : [a.via, size(a.bytes)];
+  return `${a.via === 'url' ? shownUrl(a.source) : a.source} (${meta.concat(describeSlice(a.processing)).join(', ')})`;
 }
 
 // `src` below is what resolve() returns, or the same shape rebuilt from a
@@ -562,7 +738,9 @@ module.exports = {
   INLINE_LIMIT,
   PDF_INLINE_LIMIT,
   INLINE_HEADROOM,
+  MIME_BY_EXT,
   mcpOptionParsers,
+  attachOptionParsers,
   buildTools,
   withEnv,
   planAttachments,

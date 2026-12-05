@@ -24,7 +24,7 @@ The EU AI Act's high-risk obligations phase in from August 2026, whereas...
 
 ## Setup
 
-Needs Node.js 22+ and a Gemini API key. **Getting a key needs no billing account and no card.** `gemini-3.5-flash-lite` (the default model, GA since July 2026) runs free within the [free tier's](https://ai.google.dev/gemini-api/docs/pricing) daily quota; past that, paid rates apply.
+Needs Node.js 22+ and a Gemini API key. **Getting a key needs no billing account and no card.** `gemini-4-hydrogen` (the default model, GA since November 2026) runs free within the [free tier's](https://ai.google.dev/gemini-api/docs/pricing) daily quota; past that, paid rates apply.
 
 1. Get a key at **<https://aistudio.google.com/apikey>**
 2. Put it in your environment:
@@ -84,7 +84,8 @@ This week in AI: ...
 | `gemcatch get <id>` | Prints the full response if complete, otherwise the current status. On a [plan](#see-the-plan-before-you-pay-for-the-run), the plan plus the approve/refine commands. |
 | `gemcatch refine <id> "<instruction>"` | Sends an instruction back to a plan and returns a revised plan. |
 | `gemcatch approve <id>` | Approves a plan and submits the research run it describes. |
-| `gemcatch list` | All tasks, newest first: id, age, status, prompt. Plan chains are indented under their root. |
+| `gemcatch followup <id> "<instruction>"` | Sends a follow-up question on a completed task or report using a model. |
+| `gemcatch list` | All tasks, newest first: id, age, status, prompt. Plan and follow-up chains are indented under their root. |
 | `gemcatch export` | Concatenates finished results, each under its prompt, to stdout or a file (Markdown or JSON). |
 | `gemcatch digest` | Feeds a tag's completed results through one Gemini call into a single summary. |
 | `gemcatch watch <id>` | Polls until the task finishes, then prints the result. |
@@ -100,10 +101,14 @@ Useful flags:
 | Flag | On | Does |
 | --- | --- | --- |
 | `--json` | most commands | Machine-readable output. |
-| `-m, --model <id>` | `research`, `batch` | Override the model. |
+| `-m, --model <id>` | `research`, `batch`, `followup` | Override the model. |
+| `--thinking-level <level>` | `research`, `batch`, `followup` | Reasoning depth: `low`, `medium`, `high`, `xhigh`, or `minimal` on 3.x models. |
 | `-a, --agent <id>` | `research`, `batch` | Submit to a [research agent](#research-agents) instead of a model. Mutually exclusive with `--model`. |
 | `--plan` | `research`, `batch` | Ask the agent for a [research plan](#see-the-plan-before-you-pay-for-the-run) first, to refine and approve. Needs `--agent`. |
-| `--attach <path\|url>` | `research`, `batch` | Give the agent a PDF, CSV or image ([your own data](#research-over-your-own-data)). Repeatable. Needs `--agent`. |
+| `--attach <path\|url>` | `research`, `batch` | Attach a PDF, Office doc, OpenDocument, CSV or image ([your own data](#research-over-your-own-data)). Repeatable. |
+| `--pages <start-end>` | `research`, `batch` | Page or slide range for PDF, Word, and presentation attachments (e.g. `1-10`). |
+| `--sheet <index>` | `research`, `batch` | 1-indexed worksheet for `.xlsx`, `.xls`, and `.ods` attachments. |
+| `--cells <range>` | `research`, `batch` | A1 cell range for spreadsheet attachments (e.g. `A1:Z99`). |
 | `--mcp <url>` | `research`, `batch` | Let the agent call a remote MCP server. Repeatable; `--mcp-header`, `--mcp-allow` and `--mcp-name` apply to the one before them. Needs `--agent`. |
 | `--file-search <store>` | `research`, `batch` | Let the agent search a File Search store. Repeatable. Needs `--agent`. |
 | `--no-web` | `research`, `batch` | Drop Google Search and URL Context, so the agent reads only what you gave it. Needs `--agent`. |
@@ -112,7 +117,7 @@ Useful flags:
 | `-s, --system <text>` | `research`, `batch` | Set a system instruction. |
 | `-f, --file <path>` | `research` | Read the prompt from a file. |
 | `-t, --tag <tag>` | `research`, `batch`, `list` | Label tasks and filter them. |
-| `-w, --watch` | `research`, `batch` | Submit and wait, in one command. |
+| `-w, --watch` | `research`, `batch`, `followup` | Submit and wait, in one command. |
 | `--separator <str>` | `batch` | Split the file on this delimiter line for multi-line prompts. |
 | `-i, --interval <s>` | `watch`, `daemon` | Poll rate in seconds; must be > 0. Default 10s for `watch`, 300s for `daemon`. |
 | `--exit-when-idle` | `daemon` | Stop once nothing is left in flight. |
@@ -121,7 +126,7 @@ Useful flags:
 | `--format <md\|json>` | `export` | Output format. Default `md`. |
 | `-o, --out <file>` | `export` | Write to a file instead of stdout. |
 | `--include-plans` | `export` | Also emit a chain's plan turns, not just its report. |
-| `--dry-run` | `research`, `batch`, `refine`, `approve`, `prune` | Show what would go — including the projected agent spend; submit/delete nothing. |
+| `--dry-run` | `research`, `batch`, `refine`, `approve`, `followup`, `prune` | Show what would go, including the projected agent spend. Submits and deletes nothing. |
 | `--raw` | `get` | Dump the raw interaction JSON. |
 
 IDs are the first 8 characters of a UUID. Any unique prefix works, so `gemcatch get 8f3a` is fine.
@@ -287,13 +292,31 @@ $ gemcatch export --tag batch-1a2b3c -o reports.md                  # every repo
 
 Drop `--plan` and the first two lines become the 0.4.0 one-shot flow, which still works exactly as it did.
 
-## Research over your own data
+### Follow up on a completed report or task: `gemcatch followup`
 
-Out of the box a Deep Research agent reads the public web. These flags hand it your files, your MCP servers and your File Search stores as well, and `--visualize` lets it draw charts. They are agent features, so every one of them needs `--agent`. Without it gemcatch stops with one line naming the flag and sends nothing.
-
-### Files: `--attach`
+Once a Deep Research report (or any model task) finishes, you can ask follow-up questions against its `interaction_id` without repeating the prompt or re-running the research agent. Follow-ups run with a model, defaulting to the parent task's model or `gemini-4-hydrogen` for agent reports:
 
 ```console
+$ gemcatch followup ab12cd34 "Focus only on EMEA margins"
+Task 3f9c210e submitted (follows up ab12cd34). Run: gemcatch get 3f9c210e when ready.
+```
+
+You can override the model or reasoning depth (`gemcatch followup ab12cd34 "..." -m gemini-4-carbon --thinking-level xhigh -w`), inherit the parent's tag for `list --tag` and `export --tag`, and chain follow-ups across turns. Unapproved plans are rejected before anything is sent, and expired interactions report the 1-day/55-day retention window clearly instead of passing through a bare 404.
+
+## Research over your own data
+
+`--attach` and its slicing flags (`--pages`, `--sheet`, `--cells`) work on model runs and `--agent` runs alike. The source-tool and chart flags (`--mcp`, `--file-search`, `--no-web` and `--visualize`) are Deep Research agent features, so those still need `--agent` and stop in one line if passed without it.
+
+### Files and slicing: `--attach`, `--pages`, `--sheet`, `--cells`
+
+```console
+$ gemcatch research "Summarize deck risks" --attach q4.pptx --pages 1-10 --thinking-level high
+Task 5c4e18b2 submitted. Run: gemcatch get 5c4e18b2 when ready.
+
+$ gemcatch research "Audit Q4 EBITDA formulas" --attach model.xlsx --sheet 2 --cells A1:H50 --dry-run
+Attachments: model.xlsx (inline, 12 KB, sheet 2, cells A1:H50)
+Would submit to gemini-4-hydrogen: Audit Q4 EBITDA formulas. Nothing submitted (--dry-run).
+
 $ gemcatch research "Which region is growing fastest, and does the board pack agree?" --agent deep-research \
     --attach sales-2026.csv --attach q3-board-pack.pdf --attach whiteboard.png \
     --attach customer-contracts-2026.pdf --yes
@@ -303,7 +326,9 @@ Uploading customer-contracts-2026.pdf (40.0 MB) to the Files API...
 Task 7cf00c5b submitted. Run: gemcatch get 7cf00c5b when ready.
 ```
 
-PDF and CSV go in as documents; PNG, JPEG, WebP, HEIC, HEIF, GIF and BMP as images. The type comes from the extension, and anything else is refused before you're asked to pay, with a nudge to export a Word file as PDF or a spreadsheet as CSV. `--attach` also takes an https URL, which is passed to the agent by reference. A URL with no supported extension (arxiv's `https://arxiv.org/pdf/1706.03762`, say) gets one HEAD request to read its Content-Type, or a one-byte GET if the server refuses HEAD. The query string of a signed URL is sent as given and shown as `***` everywhere else, the store included.
+Documents include PDF (`.pdf`), CSV (`.csv`), Microsoft Word (`.docx`, `.doc`, `.dotx`), OpenDocument Text (`.odt`), PowerPoint (`.pptx`, `.ppt`), OpenDocument Presentation (`.odp`), Excel (`.xlsx`, `.xls`), and OpenDocument Spreadsheet (`.ods`). Images include PNG, JPEG, WebP, HEIC, HEIF, GIF, and BMP. Plain-text or markup types (`.txt`, `.md`, `.rtf`, `.html`, `.htm`, `.tsv`) are refused before submission with a hint to export as PDF or CSV.
+
+For paginated files (`.pdf`, `.docx`, `.doc`, `.dotx`, `.odt`, `.pptx`, `.ppt`, `.odp`), `--pages <start-end>` (or a single `<page>`, `<start>-`, `-<end>`) sets `processing.page_options`. For spreadsheets (`.xlsx`, `.xls`, `.ods`), `--sheet <index>` (1-indexed) and `--cells <A1:Z99>` set `processing.spreadsheet_options`. When attaching multiple files in one command, place each slice flag after the `--attach` it applies to; incompatible combinations (such as `--cells` on a PDF or `--pages` on `.xlsx`) fail fast before upload or spend. `--attach` also takes an https URL, which is passed by reference (extensionless URLs get a HEAD request or one-byte GET for `Content-Type`, and signed query strings are masked as `***` everywhere outside the request).
 
 Local files are sent inline, in the order given, as long as the request stays under the API's inline limit: 100 MB of base64, or 50 MB once a PDF is in it. The first file that doesn't fit, and every file after it, goes up through the Files API instead and is referenced by URI. Google keeps uploads for 48 hours. On a `--plan` run gemcatch prints when they expire, and a `refine` or `approve` after that gets a warning. A file given twice is sent once.
 
@@ -371,7 +396,7 @@ CREATE TABLE tasks (id TEXT PRIMARY KEY, prompt TEXT, interaction_id TEXT,
                     status TEXT DEFAULT 'pending', result TEXT, created_at INTEGER);
 -- plus model, system_instruction, tag, error, usage, updated_at, agent, citations,
 --      collaborative_planning, previous_interaction_id, kind, parent_id,
---      tools_json, attachments_json, visualization, images_json
+--      tools_json, attachments_json, visualization, images_json, thinking_level
 ```
 
 `research` calls `interactions.create({model, input, background: true})` via [`@google/genai`](https://www.npmjs.com/package/@google/genai) and keeps the returned `id`. The polling commands call `interactions.get(id)` and write the status back. Once a task completes, the text is cached in the `result` column — `gemcatch get` then answers from disk without touching the network.
@@ -419,7 +444,7 @@ Transient failures are retried with exponential backoff and full jitter, honouri
 | --- | --- |
 | `GEMINI_API_KEY` | Your API key. `GOOGLE_API_KEY` also works. |
 | `GEMCATCH_HOME` | Where `tasks.db` lives. Default `~/.gemcatch`. |
-| `GEMCATCH_MODEL` | Default model. Default `gemini-3.5-flash-lite`. |
+| `GEMCATCH_MODEL` | Default model. Default `gemini-4-hydrogen`. |
 | `GEMCATCH_POLL_MS` | `watch` poll interval in ms. Default `10000`. |
 | `GEMCATCH_UPLOAD_POLL_MS` | How often an upload still being processed by the Files API is checked, in ms. Default `2000`. |
 | `GEMCATCH_DAEMON_S` | `daemon` interval in seconds. Default `300`. |

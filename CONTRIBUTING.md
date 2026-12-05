@@ -33,7 +33,7 @@ export GEMCATCH_HOME=/tmp/gemcatch-dev
 | `index.js` | CLI wiring, command actions, the daemon loop, output formatting. |
 | `gemini.js` | Everything that talks to the Interactions API: both transports, pacing, retries. |
 | `db.js` | SQLite store and schema migrations. |
-| `sources.js` | What an agent reads besides the prompt: the tool list, MCP headers and their masking, and the attachment plan (inline or upload). No API calls except the HEAD (or one-byte GET) that types an extensionless URL. |
+| `sources.js` | Attachments (Office, OpenDocument, PDF, CSV, images), page/spreadsheet slicing, agent tools, MCP headers and masking, and inline/upload planning. No API calls except the HEAD (or one-byte GET) that types an extensionless URL. |
 | `status.js` | The interaction lifecycle states, shared by the other modules. |
 | `test-offline.js` | The whole suite: mock API + real CLI as a subprocess. |
 
@@ -59,6 +59,9 @@ These are all load-bearing and were each learned the hard way:
 - **MCP header values and URL credentials are secrets.** Anything that prints or stores text derived from a request or response goes through `redactTools()` or `redactText()` first, and that includes API errors, which can quote the request back. The one place they're kept in clear is `tools_json`, because a later turn has to resend them. A `${VAR}` header value is stored as written and expanded by `withEnv()` right before each send, so every path that submits tools must go through it. Shown URLs go through `shownUrl()`, which hides the user, password, query and fragment, so a signed `--attach` URL is stored masked too. Later text about a task goes through `redactFor()` in `index.js`, which masks any URL naming the same resource as a stored attachment.
 - **The inline limit is per request, not per file.** 100 MB of base64, or 50 MB once a PDF is inline. `planAttachments()` fills it in order and sends everything after the first file that doesn't fit through the Files API. It reads no file content, so a bad `--attach` fails before the spend confirmation, and `materialize()` refuses a file whose size changed since. It leaves 1 MB of headroom for the prompt, and a multi-prompt `batch` turns every inline file into an upload with `uploadAll()`, since inline bytes are resent per prompt.
 - **Uploads happen after the spend is confirmed and before the row is written.** A declined confirmation uploads nothing, and a failed upload leaves no row.
+- **Slicing rides on the document block, not the request.** `--pages`, `--sheet` and `--cells` become `processing: {type: 'static', page_options | spreadsheet_options}` on that one attachment, and `buildProcessing()` refuses a slice that does not fit the file's MIME type before anything is read or uploaded. A file without a slice sends no `processing` key at all.
+- **`thinking_level` lives in `generation_config`, which only model runs take.** `submit()` adds the block only when a level was given, so a plain run keeps its request body unchanged. `validateThinkingLevel()` is the one place that knows which models accept `minimal`.
+- **A follow-up is a model turn on top of any finished interaction.** `followup` sends `model` plus `previous_interaction_id`, never `agent`, so it is not spend-guarded and is not priced in `stats`. It refuses a plan nobody approved, since there is no report to ask about yet.
 
 ## Tests
 

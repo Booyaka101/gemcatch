@@ -51,6 +51,8 @@ const MIGRATIONS = [
   ['attachments_json', 'TEXT'],
   ['visualization', 'TEXT'],
   ['images_json', 'TEXT'],
+  // 0.7.0: thinking_level sent in generation_config (NULL when omitted).
+  ['thinking_level', 'TEXT'],
 ];
 
 let _db = null;
@@ -96,10 +98,10 @@ function createTask(fields) {
     .prepare(
       'INSERT INTO tasks (id, prompt, status, created_at, updated_at, model, system_instruction, tag, agent, ' +
         'kind, parent_id, collaborative_planning, previous_interaction_id, ' +
-        'tools_json, attachments_json, visualization, images_json) ' +
+        'tools_json, attachments_json, visualization, images_json, thinking_level) ' +
         'VALUES (@id, @prompt, @status, @now, @now, @model, @system_instruction, @tag, @agent, ' +
         '@kind, @parent_id, @collaborative_planning, @previous_interaction_id, ' +
-        '@tools_json, @attachments_json, @visualization, @images_json)'
+        '@tools_json, @attachments_json, @visualization, @images_json, @thinking_level)'
     )
     .run({
       id,
@@ -120,6 +122,7 @@ function createTask(fields) {
       attachments_json: t.attachmentsJson || null,
       visualization: t.visualization || null,
       images_json: t.imagesJson || null,
+      thinking_level: t.thinkingLevel || null,
     });
   return id;
 }
@@ -174,7 +177,7 @@ function listTasks(opts) {
   }
   let sql = 'SELECT * FROM tasks';
   if (where.length) sql += ` WHERE ${where.join(' AND ')}`;
-  sql += ' ORDER BY created_at DESC';
+  sql += ' ORDER BY created_at DESC, rowid DESC';
   // Presence, not truthiness: `--limit 0` is a real cap (return nothing), so it
   // must not be treated the same as "no limit given". The caller validates that
   // it is a non-negative integer before we get here.
@@ -237,9 +240,12 @@ function billedAgentCounts() {
     .all();
 }
 
-// Plan/report totals for `stats`. Ordinary tasks are not a row here; they are
-// already accounted for in counts(), and a store that has never planned reports
-// nothing at all.
+function childTasks(parentId) {
+  return db().prepare('SELECT * FROM tasks WHERE parent_id = ? ORDER BY created_at ASC, rowid ASC').all(parentId);
+}
+
+// Plan/report/followup totals for `stats`. Ordinary tasks are not a row here;
+// they are already accounted for in counts().
 function kindCounts() {
   return db()
     .prepare("SELECT kind, COUNT(*) AS n FROM tasks WHERE kind IS NOT NULL AND kind != 'task' GROUP BY kind")
@@ -256,6 +262,7 @@ module.exports = {
   HOME,
   createTask,
   getTask,
+  childTasks,
   setInteraction,
   setStatus,
   listTasks,
