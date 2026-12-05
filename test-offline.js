@@ -135,28 +135,44 @@ const server = http.createServer((req, res) => {
       bodies.push(raw);
       const body = JSON.parse(raw);
       assert.strictEqual(body.background, true, 'background must be true');
-      // A plain string, or (attachments) a text block followed by documents and
-      // images, each carrying inline data or a uri but never both.
+      // A continuation hop sends continuation_token + previous_interaction_id
+      // with no input; otherwise input is a string or [text, ...attachments].
       const input = body.input;
-      if (typeof input !== 'string') {
-        assert(Array.isArray(input) && input.length > 1, 'input is a string or a text block plus attachments');
-        assert.strictEqual(input[0].type, 'text', 'the prompt comes first');
-        assert.strictEqual(typeof input[0].text, 'string');
-        for (const item of input.slice(1)) {
-          assert(item.type === 'document' || item.type === 'image', `attachment type: ${item.type}`);
-          assert.strictEqual(typeof item.mime_type, 'string', 'every attachment names its mime_type');
-          assert(!!item.data !== !!item.uri, 'exactly one of data or uri');
-          if (item.processing !== undefined) {
-            assert.strictEqual(item.type, 'document', 'processing applies only to document blocks');
-            assert.strictEqual(item.processing.type, 'static', 'processing.type must be static');
-          }
-          if (item.uri && item.uri.includes('/v1beta/files/')) {
-            const f = uploads.get(item.uri.split('/v1beta/')[1]);
-            assert(f && f.state === 'ACTIVE', 'an uploaded file is referenced only once ACTIVE');
+      let prompt;
+      let prevInteraction;
+      if (body.continuation_token !== undefined) {
+        assert(body.previous_interaction_id, 'continuation_token requires previous_interaction_id');
+        assert.strictEqual(input, undefined, 'continuation hop omits input');
+        prevInteraction = interactions.get(body.previous_interaction_id);
+        if (prevInteraction) {
+          assert.strictEqual(
+            prevInteraction.continuationToken,
+            body.continuation_token,
+            'continuation_token matches server token'
+          );
+        }
+        prompt = (prevInteraction && prevInteraction.prompt) || '';
+      } else {
+        if (typeof input !== 'string') {
+          assert(Array.isArray(input) && input.length > 1, 'input is a string or a text block plus attachments');
+          assert.strictEqual(input[0].type, 'text', 'the prompt comes first');
+          assert.strictEqual(typeof input[0].text, 'string');
+          for (const item of input.slice(1)) {
+            assert(item.type === 'document' || item.type === 'image', `attachment type: ${item.type}`);
+            assert.strictEqual(typeof item.mime_type, 'string', 'every attachment names its mime_type');
+            assert(!!item.data !== !!item.uri, 'exactly one of data or uri');
+            if (item.processing !== undefined) {
+              assert.strictEqual(item.type, 'document', 'processing applies only to document blocks');
+              assert.strictEqual(item.processing.type, 'static', 'processing.type must be static');
+            }
+            if (item.uri && item.uri.includes('/v1beta/files/')) {
+              const f = uploads.get(item.uri.split('/v1beta/')[1]);
+              assert(f && f.state === 'ACTIVE', 'an uploaded file is referenced only once ACTIVE');
+            }
           }
         }
+        prompt = typeof input === 'string' ? input : input[0].text;
       }
-      const prompt = typeof input === 'string' ? input : input[0].text;
       // An explicit tools list: known types only, MCP servers with a url and a
       // name, allowed_tools as objects, File Search stores fully qualified.
       if (body.tools !== undefined) {
@@ -208,6 +224,14 @@ const server = http.createServer((req, res) => {
             `valid thinking_level: ${body.generation_config.thinking_level}`
           );
         }
+        if (body.generation_config.max_output_tokens !== undefined) {
+          assert(
+            Number.isInteger(body.generation_config.max_output_tokens) &&
+              body.generation_config.max_output_tokens >= 1 &&
+              body.generation_config.max_output_tokens <= 1048576,
+            `valid max_output_tokens: ${body.generation_config.max_output_tokens}`
+          );
+        }
       }
       // A continuation names the interaction it follows. One the server can no
       // longer resolve -- dropped after the retention window -- is a 404, which
@@ -221,9 +245,15 @@ const server = http.createServer((req, res) => {
         }
       }
       const id = `int_${++seq}`;
+      const contHopIndex = prevInteraction && body.continuation_token ? (prevInteraction.contHopIndex || 0) + 1 : 0;
+      const initStatus = /QUEUED/.test(prompt) ? 'queued' : 'in_progress';
+      const reqCont = /REQCONT2/.test(prompt) ? contHopIndex < 2 : /REQCONT/.test(prompt) && contHopIndex === 0;
+      const reqContEmpty = /REQCONT_SILENT/.test(prompt) && contHopIndex === 0;
+      const incompleteCont = /INCOMPLETE_CONT/.test(prompt) && contHopIndex === 0;
       interactions.set(id, {
-        status: 'in_progress',
+        status: initStatus,
         prompt,
+        queuedLeft: /QUEUED/.test(prompt) ? 1 : 0,
         // SLOW stays in_progress for a couple of polls; FAIL/FLAKY/EMPTY and the
         // wedge cases resolve on the first successful one so both paths are
         // reachable in a single `get`.
@@ -244,6 +274,13 @@ const server = http.createServer((req, res) => {
         // BUDGETPAUSE mimics a max_total_tokens cap being hit: the agent run
         // "safely pauses" and the interaction comes back status: incomplete.
         budgetPause: /BUDGETPAUSE/.test(prompt),
+        multiHop: /MULTIHOP/.test(prompt),
+        omitAgentOnGet: /OMITAGENT/.test(prompt),
+        reqCont,
+        reqContEmpty,
+        incompleteCont,
+        contHopIndex,
+        continuationToken: reqCont || reqContEmpty || incompleteCont ? `ct_${id}` : undefined,
         system: body.system_instruction,
         // Echoed on every poll, as the real resource does, headers included.
         tools: body.tools,
@@ -252,7 +289,7 @@ const server = http.createServer((req, res) => {
         chart: /CHART/.test(prompt),
         jpeg: /JPEGCHART/.test(prompt),
       });
-      send(200, { id, status: 'in_progress' });
+      send(200, { id, status: initStatus });
     });
     return;
   }
@@ -294,6 +331,11 @@ const server = http.createServer((req, res) => {
         { 'Retry-After': '0' }
       );
     }
+    if (it.queuedLeft > 0) {
+      it.queuedLeft -= 1;
+      it.status = 'in_progress';
+      return send(200, { id: idPart, status: 'queued' });
+    }
     if (it.status === 'in_progress' && it.pollsLeft > 0) {
       it.pollsLeft -= 1;
       return send(200, { id: idPart, status: 'in_progress' });
@@ -312,7 +354,7 @@ const server = http.createServer((req, res) => {
       });
     }
     if (it.fails) return send(200, { id: idPart, status: 'failed', usage: { total_tokens: 3 } });
-    if (it.agent) {
+    if (it.agent && !it.reqCont) {
       // A max_total_tokens budget pause: the run stops part-way and the
       // interaction returns status incomplete -- terminal, with no report.
       if (it.budgetPause) {
@@ -365,7 +407,7 @@ From ${cited}.`;
       }
       return send(200, {
         id: idPart,
-        agent: it.agent,
+        ...(it.omitAgentOnGet ? {} : { agent: it.agent }),
         status: 'completed',
         previous_interaction_id: it.previousInteractionId,
         tools: it.tools,
@@ -375,6 +417,67 @@ From ${cited}.`;
           { type: 'thought', signature: 'redacted' },
           { type: 'model_output', content: draft },
           { type: 'model_output', content: report, citations },
+        ],
+      });
+    }
+    if (it.reqCont || it.reqContEmpty) {
+      const partText = it.reqContEmpty ? '' : `hop${(it.contHopIndex || 0) + 1}-`;
+      return send(200, {
+        id: idPart,
+        ...(it.agent ? { agent: it.agent } : {}),
+        status: 'requires_continuation',
+        continuation_token: it.continuationToken,
+        ...(it.previousInteractionId ? { previous_interaction_id: it.previousInteractionId } : {}),
+        ...(it.generationConfig ? { generation_config: it.generationConfig } : {}),
+        usage: { total_tokens: 65536 },
+        steps: [
+          ...(it.contHopIndex ? [] : [{ type: 'user_input', content: [{ type: 'text', text: it.prompt }] }]),
+          { type: 'thought', signature: 'redacted' },
+          ...(partText ? [{ type: 'model_output', content: [{ type: 'text', text: partText }] }] : []),
+        ],
+      });
+    }
+    if (it.incompleteCont) {
+      return send(200, {
+        id: idPart,
+        status: 'incomplete',
+        continuation_token: it.continuationToken,
+        ...(it.generationConfig ? { generation_config: it.generationConfig } : {}),
+        usage: { total_tokens: 32768 },
+        steps: [
+          { type: 'user_input', content: [{ type: 'text', text: it.prompt }] },
+          { type: 'model_output', content: [{ type: 'text', text: 'inc1-' }] },
+        ],
+      });
+    }
+    if (it.contHopIndex > 0) {
+      const finalHop = it.text === '' ? '' : `hop${it.contHopIndex + 1}`;
+      return send(200, {
+        id: idPart,
+        status: 'completed',
+        previous_interaction_id: it.previousInteractionId,
+        ...(it.generationConfig ? { generation_config: it.generationConfig } : {}),
+        usage: { total_tokens: 42 },
+        steps: [
+          { type: 'thought', signature: 'redacted' },
+          { type: 'model_output', content: [{ type: 'text', text: finalHop }] },
+        ],
+      });
+    }
+    if (it.multiHop) {
+      return send(200, {
+        id: idPart,
+        status: 'completed',
+        ...(it.previousInteractionId ? { previous_interaction_id: it.previousInteractionId } : {}),
+        ...(it.generationConfig ? { generation_config: it.generationConfig } : {}),
+        usage: { total_tokens: 200000 },
+        steps: [
+          { type: 'user_input', content: [{ type: 'text', text: it.prompt }] },
+          { type: 'thought', signature: 'sig1' },
+          { type: 'model_output', content: [{ type: 'text', text: 'hop1-' }] },
+          { type: 'thought', signature: 'sig2' },
+          { type: 'model_output', content: [{ type: 'text', text: 'hop2-' }] },
+          { type: 'model_output', content: [{ type: 'text', text: 'hop3' }] },
         ],
       });
     }
@@ -549,9 +652,64 @@ async function submit(prompt, args, extra) {
     ],
   };
   assert.strictEqual(gemini.textOf(agentShaped), 'the final report');
+  assert.strictEqual(gemini.textFromSteps(agentShaped.steps, { multiHop: false }), 'the final report');
+  assert.strictEqual(
+    gemini.textOf({
+      agent: 'deep-research-preview-04-2026',
+      output_text: 'interim draftthe final report',
+      steps: agentShaped.steps,
+    }),
+    'the final report',
+    'SDK output_text must not leak interim drafts on agent runs'
+  );
   assert.deepStrictEqual(gemini.citationsOf(agentShaped), [{ title: 'A Source', url: 'https://example.com/a' }]);
   assert.strictEqual(gemini.citationsOf({ steps: [] }), null, 'a model run has no citations');
   ok('textOf takes the final step of an agent run; citationsOf gathers sources, textOf excludes them');
+
+  // Long Decode multi-hop extraction joins all model_output steps in order,
+  // while opts.isAgent forces final-step-only even if interaction.agent is absent.
+  const multiHopSteps = [
+    { type: 'user_input', content: [{ type: 'text', text: 'Write proof' }] },
+    { type: 'thought', signature: 'sig1' },
+    { type: 'model_output', content: [{ type: 'text', text: 'hop1-' }] },
+    { type: 'thought', signature: 'sig2' },
+    { type: 'model_output', content: [{ type: 'text', text: 'hop2-' }] },
+    { type: 'model_output', content: [{ type: 'text', text: 'hop3' }] },
+  ];
+  assert.strictEqual(gemini.textFromSteps(multiHopSteps), 'hop1-hop2-hop3');
+  assert.strictEqual(gemini.textOf({ steps: multiHopSteps }), 'hop1-hop2-hop3');
+  assert.strictEqual(
+    gemini.textOf({
+      output_text: 'hop3',
+      steps: [
+        { type: 'model_output', content: [{ type: 'text', text: 'hop1-' }] },
+        { type: 'user_input', content: [{ type: 'text', text: 'internal boundary' }] },
+        { type: 'model_output', content: [{ type: 'text', text: 'hop2-' }] },
+        { type: 'model_output', content: [{ type: 'text', text: 'hop3' }] },
+      ],
+    }),
+    'hop1-hop2-hop3',
+    'multi-hop model_output steps override a truncated SDK output_text'
+  );
+  assert.strictEqual(
+    gemini.textOf({
+      output_text: 'preferred',
+      steps: [{ type: 'model_output', content: [{ type: 'text', text: 'single step' }] }],
+    }),
+    'preferred',
+    'single-step response still prefers SDK output_text'
+  );
+  assert.strictEqual(gemini.textOf({ steps: multiHopSteps }, { isAgent: true }), 'hop3');
+  assert.strictEqual(gemini.validateMaxOutputTokens(262144), 262144);
+  assert.strictEqual(gemini.validateMaxOutputTokens('1048576'), 1048576);
+  for (const badMax of [0, -5, 1048577, 1.5, '1.5', 'abc', '']) {
+    assert.throws(() => gemini.validateMaxOutputTokens(badMax), /invalid --max-output-tokens/);
+  }
+  assert.throws(
+    () => gemini.validateMaxOutputTokens(262144, 'deep-research-preview-04-2026'),
+    /--max-output-tokens applies to model runs/
+  );
+  ok('textFromSteps joins multi-hop model_output steps while isolating agents; validateMaxOutputTokens enforces 1..1048576');
 
   // ONE alias table: known aliases resolve to the full preview ids, anything
   // else passes through untouched so future agent ids need no gemcatch release.
@@ -575,7 +733,14 @@ async function submit(prompt, args, extra) {
   ok('retry policy: transient failures yes, client errors no');
 
   for (const s of status.TERMINAL) assert.strictEqual(status.isDone(s), true, `${s} terminal`);
+  for (const s of status.RESUMABLE) {
+    assert.strictEqual(status.isDone(s), true, `${s} done polling`);
+    assert.strictEqual(status.isResumable(s), true, `${s} resumable`);
+    assert.strictEqual(status.isSuccess(s), false, `${s} not completed`);
+  }
   for (const s of status.ACTIVE) assert.strictEqual(status.isDone(s), false, `${s} active`);
+  assert(status.ACTIVE.includes('queued'), 'queued is an active status');
+  assert.strictEqual(status.isDone('queued'), false);
   assert.strictEqual(status.isSuccess('completed'), true);
   assert.strictEqual(status.isSuccess('failed'), false);
   ok('status helpers match the SDK InteractionStatus union');
@@ -2693,6 +2858,253 @@ async function submit(prompt, args, extra) {
     const fuEmpty = await failOf(['followup', fu1Row.id, '   '], { env: fuEnv });
     assert(/provide an instruction/.test(fuEmpty.stderr), fuEmpty.stderr);
     ok('followup chains onto completed tasks/reports, rejects unapproved plans and 404 rows, and keeps list/export chain order');
+
+    // ======================================================================
+    // Gemini 4 Long Decode, queued, requires_continuation, continue (0.8.0)
+    // ======================================================================
+
+    const ldEnv = { GEMCATCH_HOME: path.join(HOME, 'long-decode'), GEMCATCH_MODEL: '' };
+
+    // Worked example: queued -> in_progress -> completed across 3 model_output steps
+    const ldWork = await cli(
+      ['research', 'QUEUED MULTIHOP Write proof', '--max-output-tokens', '262144', '-w'],
+      { env: ldEnv }
+    );
+    assert.strictEqual(ldWork.stdout.trim(), 'hop1-hop2-hop3', 'all three model_output hops join completely');
+    assert(/exceeds 65536 and triggers multi-hop Long Decode/.test(ldWork.stderr), `Long Decode note on stderr: ${ldWork.stderr}`);
+    assert(/queued/.test(ldWork.stderr) && /in_progress/.test(ldWork.stderr) && /completed/.test(ldWork.stderr), `watch polls queued -> in_progress -> completed: ${ldWork.stderr}`);
+    assert.deepStrictEqual(sentFor('QUEUED MULTIHOP Write proof').json.generation_config, { max_output_tokens: 262144 });
+    const ldWorkRow = qget(ldEnv.GEMCATCH_HOME, "SELECT id, max_output_tokens, result FROM tasks WHERE prompt = 'QUEUED MULTIHOP Write proof'");
+    assert.strictEqual(ldWorkRow.max_output_tokens, 262144);
+    assert.strictEqual(ldWorkRow.result, 'hop1-hop2-hop3');
+    const hitsBeforeCache = getHits;
+    assert.strictEqual((await out(['get', ldWorkRow.id], { env: ldEnv })).trim(), 'hop1-hop2-hop3');
+    assert.strictEqual(getHits, hitsBeforeCache, 'completed Long Decode result served from SQLite cache');
+
+    // Deep Research agent isolation over REST even when GET omits `agent` field
+    const isoRun = await cli(['research', 'OMITAGENT report', '--agent', 'deep-research', '--yes', '-w'], { env: ldEnv });
+    assert(isoRun.stdout.includes(AGENT_ANSWER), isoRun.stdout);
+    assert(!isoRun.stdout.includes('Interim'), 'interim draft still excluded when response omits agent');
+    ok('Long Decode worked example polls queued -> in_progress -> completed across 3 hops; agent final-step isolation preserved');
+
+    // --max-output-tokens on research, batch, followup + --dry-run + merging with --thinking-level
+    const dryLow = await cli(['research', 'within 64k', '--max-output-tokens', '32768', '--dry-run'], { env: ldEnv });
+    assert(/max_output_tokens: 32768/.test(dryLow.stdout), dryLow.stdout);
+    assert(!/exceeds 65536/.test(dryLow.stderr), 'no Long Decode warning at <= 65536');
+    const dryHigh = await cli(
+      ['research', 'over 64k', '--thinking-level', 'high', '--max-output-tokens', '262144', '--dry-run', '--json'],
+      { env: ldEnv }
+    );
+    assert(/exceeds 65536/.test(dryHigh.stderr), 'Long Decode warning on > 65536 dry-run');
+    const dryHighJson = JSON.parse(dryHigh.stdout);
+    assert.strictEqual(dryHighJson.thinking_level, 'high');
+    assert.strictEqual(dryHighJson.max_output_tokens, 262144);
+
+    await cli(['research', 'merged gen config', '--thinking-level', 'high', '--max-output-tokens', '131072'], { env: ldEnv });
+    assert.deepStrictEqual(sentFor('merged gen config').json.generation_config, {
+      thinking_level: 'high',
+      max_output_tokens: 131072,
+    });
+
+    const ldBatchDry = await cli(['batch', '-', '--max-output-tokens', '131072', '--dry-run', '--json'], {
+      env: ldEnv,
+      stdin: 'ld batch one\nld batch two\n',
+    });
+    assert.strictEqual(JSON.parse(ldBatchDry.stdout).max_output_tokens, 131072);
+    assert(/exceeds 65536/.test(ldBatchDry.stderr));
+    await cli(['batch', '-', '--max-output-tokens', '131072', '-t', 'ldb'], {
+      env: ldEnv,
+      stdin: 'ld batch one\nld batch two\n',
+    });
+    for (const p of ['ld batch one', 'ld batch two']) {
+      assert.deepStrictEqual(sentFor(p).json.generation_config, { max_output_tokens: 131072 });
+      assert.strictEqual(qget(ldEnv.GEMCATCH_HOME, 'SELECT max_output_tokens FROM tasks WHERE prompt = ?', p).max_output_tokens, 131072);
+    }
+
+    const ldFuDry = await cli(
+      ['followup', ldWorkRow.id, 'extend section 2', '--max-output-tokens', '131072', '--dry-run', '--json'],
+      { env: ldEnv }
+    );
+    assert.strictEqual(JSON.parse(ldFuDry.stdout).max_output_tokens, 131072);
+    await cli(['followup', ldWorkRow.id, 'extend section 2', '--thinking-level', 'medium', '--max-output-tokens', '131072'], {
+      env: ldEnv,
+    });
+    assert.deepStrictEqual(sentFor('extend section 2').json.generation_config, {
+      thinking_level: 'medium',
+      max_output_tokens: 131072,
+    });
+
+    // Validation errors on research, batch, followup write zero rows
+    const ldBadEnv = { GEMCATCH_HOME: path.join(HOME, 'ld-bad'), GEMCATCH_MODEL: '' };
+    for (const badArgs of [
+      ['research', 'x', '--max-output-tokens', '0'],
+      ['research', 'x', '--max-output-tokens', '1048577'],
+      ['research', 'x', '--max-output-tokens', '12.5'],
+      ['research', 'x', '--max-output-tokens', 'abc'],
+      ['research', 'x', '--agent', 'deep-research', '--yes', '--max-output-tokens', '65536'],
+      ['batch', '-', '--agent', 'deep-research', '--yes', '--max-output-tokens', '65536'],
+      ['followup', ldWorkRow.id, 'ask', '--max-output-tokens', '0'],
+    ]) {
+      const e = await failOf(badArgs, { env: badArgs[0] === 'followup' ? ldEnv : ldBadEnv, stdin: 'q\n' });
+      assert(/--max-output-tokens/.test(e.stderr), `${badArgs.join(' ')}: ${e.stderr}`);
+    }
+    assert.strictEqual(taskCount(ldBadEnv.GEMCATCH_HOME), 0, 'bad --max-output-tokens writes zero rows');
+    ok('--max-output-tokens wires through research, batch, followup, --dry-run, and generation_config validation');
+
+    // queued polling via status, sync, and daemon --exit-when-idle
+    const qEnv = { GEMCATCH_HOME: path.join(HOME, 'queued-flow'), GEMCATCH_MODEL: '' };
+    const q1 = JSON.parse(await out(['research', 'QUEUED status check', '--json'], { env: qEnv }));
+    assert.strictEqual(q1.status, 'queued', 'submit captures queued status');
+    assert(/queued/.test(await out(['status', q1.id], { env: qEnv })), 'status polls queued');
+    const qSync = JSON.parse(await out(['sync', '--json'], { env: qEnv }));
+    assert.strictEqual(qSync.refreshed[0].id, q1.id, 'sync includes queued tasks');
+    const qDaemon = await cliTimeout(['daemon', '-i', '0.03', '--exit-when-idle', '--json'], { env: qEnv }, 15000);
+    assert.strictEqual(qDaemon.timedOut, false);
+    assert.strictEqual(qget(qEnv.GEMCATCH_HOME, 'SELECT status FROM tasks WHERE id = ?', q1.id).status, 'completed');
+    ok('queued tasks stay active across status, sync, and daemon --exit-when-idle');
+
+    // requires_continuation, continuation_token, and gemcatch continue
+    const rcEnv = { GEMCATCH_HOME: path.join(HOME, 'req-cont'), GEMCATCH_MODEL: '' };
+    const rcRun = await cli(
+      [
+        'research', 'REQCONT long derivation', '-m', 'gemini-4-carbon', '-s', 'be rigorous',
+        '--thinking-level', 'high', '--max-output-tokens', '262144', '-t', 'proofs',
+      ],
+      { env: rcEnv }
+    );
+    const rcId = idOf(rcRun.stdout);
+    // Watch stops cleanly on requires_continuation (surfaces partial text + continue hint, exit 0)
+    const rcWatch = await cli(['watch', rcId, '-i', '0.02'], { env: rcEnv });
+    assert.strictEqual(rcWatch.code, 0, 'watch on requires_continuation is not a failure');
+    assert.strictEqual(rcWatch.stdout.trim(), 'hop1-');
+    assert(/requires_continuation/.test(rcWatch.stderr) && new RegExp(`gemcatch continue ${rcId}`).test(rcWatch.stderr), rcWatch.stderr);
+    const rcRow = qget(rcEnv.GEMCATCH_HOME, 'SELECT * FROM tasks WHERE id = ?', rcId);
+    assert.strictEqual(rcRow.status, 'requires_continuation');
+    assert.strictEqual(rcRow.result, 'hop1-');
+    assert.strictEqual(rcRow.error, null, 'requires_continuation must not store text in error');
+    assert.strictEqual(rcRow.continuation_token, `ct_${rcRow.interaction_id}`);
+
+    // sync skips requires_continuation; daemon --exit-when-idle converges; get surfaces clear status
+    assert.strictEqual((await out(['sync'], { env: rcEnv })).trim(), 'Nothing in flight.');
+    const rcDaemon = await cliTimeout(['daemon', '-i', '0.02', '--exit-when-idle'], { env: rcEnv }, 10000);
+    assert.strictEqual(rcDaemon.timedOut, false);
+    const rcGetJson = JSON.parse(await out(['get', rcId, '--json'], { env: rcEnv }));
+    assert.strictEqual(rcGetJson.status, 'requires_continuation');
+    assert.strictEqual(rcGetJson.result, 'hop1-');
+    assert.strictEqual(rcGetJson.continuation_token, `ct_${rcRow.interaction_id}`);
+    assert.strictEqual(rcGetJson.continue, `gemcatch continue ${rcId}`);
+    const rcFuBlocked = await failOf(['followup', rcId, 'too soon'], { env: rcEnv });
+    assert(new RegExp(`gemcatch continue ${rcId}`).test(rcFuBlocked.stderr), rcFuBlocked.stderr);
+
+    // continue --dry-run, then continue (fire-and-forget -> daemon -> combined result + export + list + stats)
+    const rcDry = JSON.parse(await out(['continue', rcId, '--dry-run', '--json'], { env: rcEnv }));
+    assert.strictEqual(rcDry.kind, 'continuation');
+    assert.strictEqual(rcDry.model, 'gemini-4-carbon');
+    assert.strictEqual(rcDry.thinking_level, 'high');
+    assert.strictEqual(rcDry.max_output_tokens, 262144);
+    assert.strictEqual(rcDry.previous_interaction_id, rcRow.interaction_id);
+    assert.strictEqual(rcDry.continuation_token, rcRow.continuation_token);
+
+    const rcCont = JSON.parse(await out(['continue', rcId, '--json'], { env: rcEnv }));
+    assert.strictEqual(rcCont.kind, 'continuation');
+    assert.strictEqual(rcCont.parent_id, rcId);
+    const contCreate = JSON.parse(bodies[bodies.length - 1]);
+    assert.strictEqual(contCreate.input, undefined, 'continuation hop omits input');
+    assert.strictEqual(contCreate.previous_interaction_id, rcRow.interaction_id);
+    assert.strictEqual(contCreate.continuation_token, rcRow.continuation_token);
+    assert.strictEqual(contCreate.model, 'gemini-4-carbon');
+    assert.strictEqual(contCreate.system_instruction, 'be rigorous');
+    assert.deepStrictEqual(contCreate.generation_config, { thinking_level: 'high', max_output_tokens: 262144 });
+
+    await cliTimeout(['daemon', '-i', '0.02', '--exit-when-idle'], { env: rcEnv }, 10000);
+    assert.strictEqual((await out(['get', rcCont.id], { env: rcEnv })).trim(), 'hop1-hop2', 'combined result across hops');
+    const rcExport = await out(['export', '-t', 'proofs'], { env: rcEnv });
+    assert(rcExport.includes('hop1-hop2') && !rcExport.includes(rcId), 'default completed export emits only final combined hop');
+    const rcList = await out(['list'], { env: rcEnv });
+    assert(/requires_continuation/.test(rcList) && /continuation/.test(rcList) && /└─ REQCONT long derivation/.test(rcList), rcList);
+    const rcStats = JSON.parse(await out(['stats', '--json'], { env: rcEnv }));
+    assert.deepStrictEqual(rcStats.by_kind, [{ kind: 'continuation', n: 1 }]);
+
+    // Auto-continuing 3-hop chain via continue -w, plus empty partial hop and incomplete-with-token
+    const rc2Id = idOf(await out(['research', 'REQCONT2 three hops', '--max-output-tokens', '262144'], { env: rcEnv }));
+    const rc2Sync1 = await cli(['sync', '--json'], { env: rcEnv });
+    assert.strictEqual(JSON.parse(rc2Sync1.stdout).refreshed[0].status, 'in_progress');
+    const rc2Sync2 = await cli(['sync', '--json'], { env: rcEnv });
+    assert.strictEqual(JSON.parse(rc2Sync2.stdout).refreshed[0].status, 'requires_continuation');
+    const rc2ContW = await cli(['continue', rc2Id, '-w'], { env: rcEnv });
+    assert.strictEqual(rc2ContW.stdout.trim(), 'hop1-hop2-hop3', 'continue -w auto-continues across remaining hops');
+    assert.strictEqual(
+      (rc2ContW.stderr.match(/Note: --max-output-tokens/g) || []).length,
+      1,
+      'continue -w warns about --max-output-tokens once, not on every auto-hop'
+    );
+
+    const watchContId = idOf(await out(['research', 'REQCONT2 watch continue', '--max-output-tokens', '262144'], { env: rcEnv }));
+    const watchCont = await cli(['watch', watchContId, '-i', '0.02', '--continue'], { env: rcEnv });
+    assert.strictEqual(watchCont.code, 0, watchCont.stderr);
+    assert.strictEqual(watchCont.stdout.trim(), 'hop1-hop2-hop3', 'watch --continue auto-continues through completion');
+
+    const cappedId = idOf(await out(['research', 'REQCONT2 hop cap', '--max-output-tokens', '262144'], { env: rcEnv }));
+    const cappedWatch = await failOf(['watch', cappedId, '-i', '0.02', '--continue'], {
+      env: { ...rcEnv, GEMCATCH_MAX_HOPS: '1' },
+    });
+    assert(/after 1 auto-hop\(s\)/.test(cappedWatch.stderr), cappedWatch.stderr);
+    assert(new RegExp(`gemcatch continue ${qget(rcEnv.GEMCATCH_HOME, 'SELECT id FROM tasks WHERE parent_id = ?', cappedId).id}`).test(cappedWatch.stderr));
+
+    const agentPauseId = idOf(await out(['research', 'REQCONT agent pause', '-a', 'deep-research', '--yes'], { env: rcEnv }));
+    await out(['get', agentPauseId], { env: rcEnv });
+    await out(['get', agentPauseId], { env: rcEnv });
+    const agentContModelErr = await failOf(['continue', agentPauseId, '-m', 'gemini-4-carbon', '--yes'], { env: rcEnv });
+    assert(/--model cannot be used when continuing an --agent task/.test(agentContModelErr.stderr), agentContModelErr.stderr);
+
+    const rcEmptyId = idOf(await out(['research', 'REQCONT_SILENT thinking only'], { env: rcEnv }));
+    await cli(['get', rcEmptyId], { env: rcEnv });
+    const rcEmptyGet = await cli(['get', rcEmptyId], { env: rcEnv });
+    assert(/requires_continuation/.test(rcEmptyGet.stdout) && new RegExp(`gemcatch continue ${rcEmptyId}`).test(rcEmptyGet.stdout));
+    const rcEmptyDone = await cli(['continue', rcEmptyId, '-w'], { env: rcEnv });
+    assert.strictEqual(rcEmptyDone.stdout.trim(), 'hop2');
+
+    const incId = idOf(await out(['research', 'INCOMPLETE_CONT cap', '--max-output-tokens', '32768'], { env: rcEnv }));
+    await cli(['get', incId], { env: rcEnv });
+    await cli(['get', incId], { env: rcEnv }).catch((e) => e); // flips to incomplete with token
+    const incCont = await cli(['continue', incId, '--max-output-tokens', '131072', '-w'], { env: rcEnv });
+    assert.strictEqual(incCont.stdout.trim(), 'inc1-hop2');
+
+    // continue refusals & expired 404 hint
+    const doneCont = await failOf(['continue', rcCont.id], { env: rcEnv });
+    assert(/already completed/.test(doneCont.stderr) && /followup/.test(doneCont.stderr));
+    const activeId = idOf(await out(['research', 'SLOW still going'], { env: rcEnv }));
+    const activeCont = await failOf(['continue', activeId], { env: rcEnv });
+    assert(/has not paused for continuation yet/.test(activeCont.stderr));
+    const expContId = idOf(await out(['research', 'REQCONT expires'], { env: rcEnv }));
+    await out(['get', expContId], { env: rcEnv });
+    await out(['get', expContId], { env: rcEnv });
+    interactions.delete(qget(rcEnv.GEMCATCH_HOME, 'SELECT interaction_id FROM tasks WHERE id = ?', expContId).interaction_id);
+    const expContErr = await failOf(['continue', expContId], { env: rcEnv });
+    assert(/gone server-side/.test(expContErr.stderr) && /55 days on paid/.test(expContErr.stderr));
+    ok('requires_continuation, continuation_token, sync/watch/daemon/get status, and gemcatch continue work end to end');
+
+    // ---- v0.7.0 -> 0.8.0 DB migration ----
+    const v070 = path.join(HOME, 'v070-mig');
+    fs.mkdirSync(v070, { recursive: true });
+    const v070Db = new Database(path.join(v070, 'tasks.db'));
+    v070Db.exec(
+      "CREATE TABLE tasks (id TEXT PRIMARY KEY, prompt TEXT, interaction_id TEXT, status TEXT DEFAULT 'pending', " +
+        'result TEXT, created_at INTEGER, model TEXT, system_instruction TEXT, tag TEXT, error TEXT, usage TEXT, ' +
+        'updated_at INTEGER, agent TEXT, citations TEXT, collaborative_planning INTEGER, previous_interaction_id TEXT, ' +
+        "kind TEXT DEFAULT 'task', parent_id TEXT, tools_json TEXT, attachments_json TEXT, visualization TEXT, images_json TEXT, " +
+        'thinking_level TEXT)'
+    );
+    v070Db
+      .prepare('INSERT INTO tasks (id, prompt, interaction_id, status, result, created_at, model, kind, thinking_level) VALUES (?,?,?,?,?,?,?,?,?)')
+      .run('pre08001', 'a 0.7.0 task', 'int_v07_1', 'completed', '0.7 answer', 100, 'gemini-4-hydrogen', 'task', 'high');
+    v070Db.close();
+    const v070Rows = JSON.parse(await out(['list', '--json'], { env: { GEMCATCH_HOME: v070 } }));
+    assert.strictEqual(v070Rows.length, 1);
+    assert.strictEqual(v070Rows[0].max_output_tokens, null);
+    assert.strictEqual(v070Rows[0].continuation_token, null);
+    assert.strictEqual((await out(['get', 'pre08001'], { env: { GEMCATCH_HOME: v070 } })).trim(), '0.7 answer');
+    ok('a v0.7.0 tasks.db migrates to 0.8.0 adding max_output_tokens and continuation_token without losing rows');
   }
 
   // ---- #3: the default SDK transport, exercised against a stubbed @google/genai.
@@ -2709,14 +3121,19 @@ async function submit(prompt, args, extra) {
         this.interactions = {
           create: async (body) => {
             assert.strictEqual(body.background, true, 'SDK submit must pass background:true');
-            assert(
-              typeof body.input === 'string' || (Array.isArray(body.input) && body.input[0].type === 'text'),
-              'SDK input is a plain string, or [text, ...attachments]'
-            );
+            if (body.continuation_token !== undefined) {
+              assert(body.previous_interaction_id, 'SDK continuation requires previous_interaction_id');
+              assert.strictEqual(body.input, undefined, 'SDK continuation omits input');
+            } else {
+              assert(
+                typeof body.input === 'string' || (Array.isArray(body.input) && body.input[0].type === 'text'),
+                'SDK input is a plain string, or [text, ...attachments]'
+              );
+            }
             assert(!(body.agent && body.model), 'SDK submit must never send agent AND model');
             assert(body.agent || body.model, 'SDK submit must send one of agent or model');
             const id = `sdk_${++sdkSeq}`;
-            const prompt = typeof body.input === 'string' ? body.input : body.input[0].text;
+            const prompt = typeof body.input === 'string' ? body.input : body.input ? body.input[0].text : '';
             sdkState.set(id, { polls: /SLOW/.test(prompt) ? 1 : 0, boom: /BOOM/.test(prompt), agent: body.agent, input: body.input, body });
             return { id, status: 'in_progress' };
           },
@@ -2736,12 +3153,13 @@ async function submit(prompt, args, extra) {
               return { id, status: 'in_progress' };
             }
             // An agent run through the SDK: multi-step, report last, citations
-            // attached -- shape() must read it the same way it reads REST.
+            // attached, even if the SDK synthesized output_text across steps.
             if (s.agent) {
               return {
                 id,
                 agent: s.agent,
                 status: 'completed',
+                output_text: `interim notes${AGENT_ANSWER}`,
                 usage: { total_tokens: 900 },
                 steps: [
                   { type: 'user_input', content: [{ type: 'text', text: 'the question' }] },
@@ -2786,6 +3204,7 @@ async function submit(prompt, args, extra) {
     const s = await sdk.submit('SLOW via the sdk', {
       model: 'gemini-4-hydrogen',
       thinkingLevel: 'high',
+      maxOutputTokens: 262144,
       previousInteractionId: 'sdk_prev',
       attachments: [
         {
@@ -2797,7 +3216,17 @@ async function submit(prompt, args, extra) {
       ],
     });
     assert.strictEqual(s.status, 'in_progress', 'SDK submit returns in_progress');
-    assert.deepStrictEqual(sdkState.get(s.interactionId).body.generation_config, { thinking_level: 'high' });
+    assert.deepStrictEqual(sdkState.get(s.interactionId).body.generation_config, {
+      thinking_level: 'high',
+      max_output_tokens: 262144,
+    });
+    const sCont = await sdk.submit('ignored', {
+      model: 'gemini-4-hydrogen',
+      previousInteractionId: 'sdk_prev',
+      continuationToken: 'ct_sdk_1',
+    });
+    assert.strictEqual(sdkState.get(sCont.interactionId).body.input, undefined, 'SDK continuation omits input');
+    assert.strictEqual(sdkState.get(sCont.interactionId).body.continuation_token, 'ct_sdk_1');
     assert.strictEqual(sdkState.get(s.interactionId).body.previous_interaction_id, 'sdk_prev');
     assert.deepStrictEqual(sdkState.get(s.interactionId).body.input[1].processing, {
       type: 'static',

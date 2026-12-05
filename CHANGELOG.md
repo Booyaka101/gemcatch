@@ -7,6 +7,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-06
+
+### Added
+
+- **`--max-output-tokens <n>`** on `research`, `batch`, `followup`, and
+  `continue` (integer `1..1048576`). Values are validated upfront, merged into
+  `generation_config.max_output_tokens` alongside `thinking_level`, surfaced in
+  `--dry-run`, and stored with the task. Values above `65536` print a note on
+  stderr that multi-hop Long Decode is enabled; `--agent` runs reject it.
+- **`gemcatch continue <id>`** (`-m`, `--thinking-level`, `--max-output-tokens`,
+  `-w`, `--yes`, `--dry-run`, `--json`) resumes a paused `requires_continuation`
+  task (or `incomplete` with a `continuation_token`) using
+  `previous_interaction_id` and `continuation_token`, inheriting the model,
+  system instruction, and generation config. With `-w`, additional hops
+  auto-continue until completion; finished continuation rows store the joined
+  output across hops and stay grouped under their parent in `list` and `export`.
+  You can also pass `--continue` to `gemcatch watch <id>` to opt an in-flight
+  or paused task into auto-continuing additional hops.
+- **Full Interactions API lifecycle support for `queued` and
+  `requires_continuation`.** `queued` stays in the active polling set across
+  `status`, `watch`, `sync`, and `daemon` (colored cyan). `requires_continuation`
+  stores `continuation_token` and partial `result` (never `error`), exits the
+  active polling loop cleanly, and prints the partial output plus the
+  `gemcatch continue <id>` command in `get`, `watch`, and `sync` (colored yellow).
+- Additive schema migration: nullable `max_output_tokens` (`INTEGER`) and
+  `continuation_token` (`TEXT`) columns. A 0.7.0 `tasks.db` upgrades in place.
+
+### Fixed
+
+- **Multi-hop Long Decode extraction across REST and SDK.** On model runs,
+  `textFromSteps()` and `textOf()` now join all `model_output` steps in order
+  instead of dropping earlier 64K hops (even if SDK `output_text` stopped at
+  an intermediate step boundary), while preserving final-step-only report
+  extraction for Deep Research agents (via `opts.isAgent` and `interaction.agent`)
+  even if the SDK synthesizes `output_text` across interim drafts.
+
 ## [0.7.0] - 2026-12-05
 
 ### Added

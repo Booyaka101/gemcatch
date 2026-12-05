@@ -9,7 +9,7 @@ const { Command, Option } = require('commander');
 const store = require('./db');
 const gemini = require('./gemini');
 const sources = require('./sources');
-const { TERMINAL, ACTIVE, PENDING, isDone, isSuccess } = require('./status');
+const { TERMINAL, RESUMABLE, ACTIVE, PENDING, isDone, isSuccess, isResumable } = require('./status');
 
 const DEFAULT_POLL_MS = Number(process.env.GEMCATCH_POLL_MS) || 10000;
 // Free-tier results are dropped after 24h, so the daemon only has to be
@@ -23,7 +23,8 @@ const DEFAULT_DAEMON_S = Number(process.env.GEMCATCH_DAEMON_S) || 300;
 // of hanging. The daemon, meant to run for days, is bounded differently: a 404
 // retires the task locally (see refresh) so it simply leaves the active set.
 const WATCH_MAX_FAILS = Number(process.env.GEMCATCH_WATCH_MAX_FAILS) || 10;
-const ALL_STATUSES = [PENDING].concat(ACTIVE, TERMINAL);
+const MAX_CONTINUATION_HOPS = Number(process.env.GEMCATCH_MAX_HOPS) || 32;
+const ALL_STATUSES = [PENDING].concat(ACTIVE, RESUMABLE, TERMINAL);
 
 // --- output ---------------------------------------------------------------
 
@@ -45,8 +46,8 @@ const edim = (s) => epaint('2', s);
 // Status colour keyed to a given painter, so one rule set serves both streams.
 function tint(pnt, s) {
   if (isSuccess(s)) return pnt('32', s); // green
-  if (s === 'in_progress' || s === PENDING) return pnt('36', s); // cyan
-  if (s === 'requires_action') return pnt('33', s); // yellow
+  if (s === 'in_progress' || s === 'queued' || s === PENDING) return pnt('36', s); // cyan
+  if (s === 'requires_action' || isResumable(s)) return pnt('33', s); // yellow
   return pnt('31', s); // red: failed/cancelled/incomplete/budget_exceeded
 }
 const colorStatus = (s) => tint(paint, s); // for stdout
@@ -315,13 +316,44 @@ function addSourceOptions(cmd) {
     .option('--visualize', 'let the agent draw charts; they are saved as image files');
 }
 
-function addThinkingOption(cmd) {
-  return cmd.addOption(
-    new Option(
-      '--thinking-level <level>',
-      'reasoning depth for model runs (low, medium, high, xhigh; minimal on most 3.x models)'
-    ).choices(gemini.THINKING_LEVELS)
-  );
+function addModelConfigOptions(cmd) {
+  return cmd
+    .addOption(
+      new Option(
+        '--thinking-level <level>',
+        'reasoning depth for model runs (low, medium, high, xhigh; minimal on most 3.x models)'
+      ).choices(gemini.THINKING_LEVELS)
+    )
+    .option(
+      '--max-output-tokens <n>',
+      `maximum output tokens (1..${gemini.MAX_OUTPUT_TOKENS_LIMIT}; > ${gemini.LONG_DECODE_THRESHOLD} enables multi-hop Long Decode)`
+    );
+}
+
+function resolveModelConfig(opts, model, agent, cfgOpts) {
+  gemini.validateThinkingLevel(opts.thinkingLevel, model, agent);
+  const maxOutputTokens = gemini.validateMaxOutputTokens(opts.maxOutputTokens, agent);
+  if (!(cfgOpts && cfgOpts.quiet) && maxOutputTokens !== undefined && maxOutputTokens > gemini.LONG_DECODE_THRESHOLD) {
+    console.error(
+      `Note: --max-output-tokens ${maxOutputTokens} exceeds ${gemini.LONG_DECODE_THRESHOLD} and triggers multi-hop Long Decode ` +
+        '(each hop re-prefills prior tokens, discounted 95% by implicit caching).'
+    );
+  }
+  return { thinkingLevel: opts.thinkingLevel, maxOutputTokens };
+}
+
+function modelConfigLabel(thinkingLevel, maxOutputTokens) {
+  const parts = [];
+  if (thinkingLevel) parts.push(`thinking: ${thinkingLevel}`);
+  if (maxOutputTokens !== undefined) parts.push(`max_output_tokens: ${maxOutputTokens}`);
+  return parts.length ? ` (${parts.join(', ')})` : '';
+}
+
+function modelConfigJson(thinkingLevel, maxOutputTokens) {
+  return {
+    ...(thinkingLevel ? { thinking_level: thinkingLevel } : {}),
+    ...(maxOutputTokens !== undefined ? { max_output_tokens: maxOutputTokens } : {}),
+  };
 }
 
 // Reads the inline attachments and uploads the rest. Runs after the spend is
@@ -419,7 +451,36 @@ function resultPayload(task, status, result, citations, images) {
 }
 
 function cachedResult(task) {
-  return { status: task.status, text: task.result, citations: parseList(task.citations), imagePaths: parseList(task.images_json) };
+  return {
+    status: task.status,
+    text: task.result,
+    citations: parseList(task.citations),
+    imagePaths: parseList(task.images_json),
+    continuationToken: task.continuation_token || null,
+  };
+}
+
+function resumablePayload(task, r) {
+  return {
+    id: task.id,
+    status: r.status,
+    result: r.text || null,
+    continuation_token: r.continuationToken || task.continuation_token || null,
+    continue: `gemcatch continue ${task.id}`,
+  };
+}
+
+function printResumable(task, r, json) {
+  emit(json, resumablePayload(task, r), () => {
+    if (r.text) {
+      console.log(withSources(r.text, r.citations, r.imagePaths));
+      console.error(`Task ${task.id}: ${ecolorStatus(r.status)}. Continue with: gemcatch continue ${task.id}`);
+    } else {
+      console.log(
+        `Task ${task.id}: ${colorStatus(r.status)}, paused at hop limit. Continue with: gemcatch continue ${task.id}`
+      );
+    }
+  });
 }
 
 function printResult(task, r, json) {
@@ -439,6 +500,14 @@ function ensureContinuable(task, noun, verb, freshHint) {
       )
     );
   }
+  if (isResumable(task.status)) {
+    die(
+      new Error(
+        `${noun} ${task.id} paused (${task.status}), so there is nothing to ${verb} yet.\n` +
+          `  Resume it first: gemcatch continue ${task.id}`
+      )
+    );
+  }
   // A task that finished any way other than `completed` is never coming back, so
   // "wait for it" would be wrong advice. Only a task still in flight gets
   // pointed at `watch`.
@@ -454,6 +523,48 @@ function ensureContinuable(task, noun, verb, freshHint) {
     );
   }
   if (!task.interaction_id) die(new Error(`${noun} ${task.id} was never submitted.`));
+  return task;
+}
+
+function needContinuationTarget(id) {
+  const task = needTask(id);
+  if (task.status === 'incomplete' && task.error === EXPIRED_ERROR) {
+    die(
+      new Error(
+        `Task ${task.id}'s interaction was dropped server-side, so it can no longer be continued.\n` +
+          `  ${RETENTION_NOTE}\n` +
+          '  Start a fresh task: gemcatch research "<prompt>"'
+      )
+    );
+  }
+  if (isSuccess(task.status)) {
+    die(
+      new Error(
+        `Task ${task.id} already completed, so there is nothing to continue.\n` +
+          `  Ask a follow-up instead: gemcatch followup ${task.id} "<instruction>"`
+      )
+    );
+  }
+  if (!isDone(task.status)) {
+    die(
+      new Error(
+        `Task ${task.id} has not paused for continuation yet (status: ${task.status}).\n` +
+          `  Wait for it: gemcatch watch ${task.id}`
+      )
+    );
+  }
+  if (!isResumable(task.status) && !(task.status === 'incomplete' && task.continuation_token)) {
+    die(
+      new Error(
+        `Task ${task.id} ended ${task.status} with no continuation token, so it cannot be continued.\n` +
+          '  Start a fresh task: gemcatch research "<prompt>"'
+      )
+    );
+  }
+  if (!task.continuation_token) {
+    die(new Error(`Task ${task.id} has status ${task.status} but no continuation_token was returned.`));
+  }
+  if (!task.interaction_id) die(new Error(`Task ${task.id} was never submitted.`));
   return task;
 }
 
@@ -656,12 +767,54 @@ async function resolvePrompt(arg, opts) {
 
 // --- core -----------------------------------------------------------------
 
+// Persist terminal/resumable output, continuation token, citations, charts, and usage.
+function persistOutcome(task, r, parentTask) {
+  const extra = {};
+  if (isDone(r.status)) {
+    if (r.text) r.text = redactFor(task, r.text);
+    const resumable = isResumable(r.status) || Boolean(r.continuationToken);
+    if (isSuccess(r.status) || resumable) {
+      let combined = r.text;
+      if (task.kind === 'continuation' && task.parent_id) {
+        const parent = parentTask || store.getTask(task.parent_id);
+        if (parent && parent.result) combined = parent.result + (r.text || '');
+      }
+      r.text = combined;
+      extra.result = combined;
+      // Agent runs return citations with the report; the docs tell users to
+      // review them to verify the sources, so they are persisted, not dropped.
+      if (r.citations && r.citations.length) {
+        r.citations = JSON.parse(redactFor(task, JSON.stringify(r.citations)));
+        extra.citations = JSON.stringify(r.citations);
+      }
+      if (r.images && r.images.length) {
+        r.imagePaths = saveImages(task, r.images);
+        extra.images_json = JSON.stringify(r.imagePaths);
+      }
+      if (r.continuationToken) extra.continuation_token = r.continuationToken;
+      else if (isSuccess(r.status)) extra.continuation_token = null;
+    } else if (r.text) {
+      extra.error = r.text;
+    }
+  }
+  if (r.usage) extra.usage = JSON.stringify(r.usage);
+  store.setStatus(task.id, r.status, extra);
+  return r;
+}
+
+function recordSubmitResult(id, r, parentTask) {
+  store.setInteraction(id, r.interactionId, r.status);
+  if (isDone(r.status) || r.continuationToken || r.usage) {
+    persistOutcome(store.getTask(id), r, parentTask);
+  }
+}
+
 // Poll one task and persist whatever came back.
 async function refresh(task) {
   if (!task.interaction_id) return { status: task.status, text: null, usage: null };
   let r;
   try {
-    r = await gemini.poll(task.interaction_id);
+    r = await gemini.poll(task.interaction_id, { isAgent: !!task.agent });
   } catch (err) {
     // A 404 is genuine and permanent: the interaction is gone -- dropped after
     // the free tier's 24h retention, or deleted -- and it will 404 identically
@@ -670,32 +823,12 @@ async function refresh(task) {
     // the end of time. Any other error (5xx, network) is transient and is
     // re-thrown for the caller to retry on its next pass.
     if (err && err.httpStatus === 404) {
-      store.setStatus(task.id, 'incomplete', { error: EXPIRED_ERROR });
+      store.setStatus(task.id, 'incomplete', { error: EXPIRED_ERROR, continuation_token: null });
       return { status: 'incomplete', text: null, usage: null, raw: null };
     }
     throw err;
   }
-  const extra = {};
-  if (isDone(r.status)) {
-    if (r.text) r.text = redactFor(task, r.text);
-    if (isSuccess(r.status)) {
-      extra.result = r.text;
-      // Agent runs return citations with the report; the docs tell users to
-      // review them to verify the sources, so they are persisted, not dropped.
-      if (r.citations && r.citations.length) {
-        r.citations = JSON.parse(redactFor(task, JSON.stringify(r.citations)));
-        extra.citations = JSON.stringify(r.citations);
-      }
-      if (r.images.length) {
-        r.imagePaths = saveImages(task, r.images);
-        extra.images_json = JSON.stringify(r.imagePaths);
-      }
-    } else if (r.text) {
-      extra.error = r.text;
-    }
-  }
-  if (r.usage) extra.usage = JSON.stringify(r.usage);
-  store.setStatus(task.id, r.status, extra);
+  persistOutcome(task, r);
   // A digest has no images of its own but lists its sources' (see digest).
   if (!r.imagePaths) r.imagePaths = parseList(task.images_json);
   return r;
@@ -753,14 +886,14 @@ const research = program
   .option('--yes', 'confirm the agent cost without asking (required when stdin is not a TTY)')
   .option('--dry-run', 'show what would be submitted (and what it would cost); submit nothing')
   .option('--json', 'machine-readable output');
-addThinkingOption(research);
+addModelConfigOptions(research);
 addSourceOptions(research)
   .description('submit a background task and exit immediately')
   .action(async (promptArg, opts, cmd) => {
     let id;
     try {
       const agent = resolveAgentOpts(opts, cmd);
-      gemini.validateThinkingLevel(opts.thinkingLevel, agent ? null : opts.model, agent);
+      const cfg = resolveModelConfig(opts, agent ? null : opts.model, agent);
       const src = await sources.resolve(opts, agent);
       for (const w of src.warnings) console.error(`Note: ${w}`);
       const prompt = await resolvePrompt(promptArg, opts);
@@ -774,7 +907,7 @@ addSourceOptions(research)
             dry_run: true,
             agent: agent || null,
             model: agent ? null : opts.model,
-            ...(opts.thinkingLevel ? { thinking_level: opts.thinkingLevel } : {}),
+            ...modelConfigJson(cfg.thinkingLevel, cfg.maxOutputTokens),
             plan: !!opts.plan,
             prompt,
             ...sources.preview(src),
@@ -783,8 +916,8 @@ addSourceOptions(research)
             if (agent) console.log(dryRunSpend(agent, 1, opts.plan, src));
             else {
               for (const line of sources.describe(src)) console.log(line);
-              const think = opts.thinkingLevel ? ` (thinking: ${opts.thinkingLevel})` : '';
-              console.log(`Would submit to ${opts.model}${think}: ${snippet(prompt)}. Nothing submitted (--dry-run).`);
+              const label = modelConfigLabel(cfg.thinkingLevel, cfg.maxOutputTokens);
+              console.log(`Would submit to ${opts.model}${label}: ${snippet(prompt)}. Nothing submitted (--dry-run).`);
             }
           }
         );
@@ -800,7 +933,8 @@ addSourceOptions(research)
         tag: opts.tag,
         kind: opts.plan ? 'plan' : 'task',
         collaborativePlanning: planning,
-        thinkingLevel: opts.thinkingLevel,
+        thinkingLevel: cfg.thinkingLevel,
+        maxOutputTokens: cfg.maxOutputTokens,
         ...sourceColumns(src, attached.record),
       });
       const r = await gemini.submit(prompt, {
@@ -808,10 +942,11 @@ addSourceOptions(research)
         agent,
         systemInstruction: opts.system,
         collaborativePlanning: planning,
-        thinkingLevel: opts.thinkingLevel,
+        thinkingLevel: cfg.thinkingLevel,
+        maxOutputTokens: cfg.maxOutputTokens,
         ...sourceArgs(src, attached.items),
       });
-      store.setInteraction(id, r.interactionId, r.status);
+      recordSubmitResult(id, r);
       if (opts.watch) {
         // Under --watch the submit line is progress, not the answer, so it
         // goes to stderr -- `gemcatch research -w "..." > out.txt` then captures
@@ -896,9 +1031,16 @@ async function watchBatch(tag, intervalMs, json) {
   }
   const tasks = store.listTasks({ tag });
   const completed = tasks.filter((t) => isSuccess(t.status)).length;
-  const failed = tasks.filter((t) => isDone(t.status) && !isSuccess(t.status)).length;
-  emit(json, { tag, completed, failed, total: tasks.length }, () =>
-    console.log(dim(`Batch ${tag}: ${completed}/${tasks.length} completed, ${failed} failed.`))
+  const paused = tasks.filter((t) => isResumable(t.status)).length;
+  const failed = tasks.filter((t) => isDone(t.status) && !isSuccess(t.status) && !isResumable(t.status)).length;
+  emit(json, { tag, completed, ...(paused ? { paused } : {}), failed, total: tasks.length }, () =>
+    console.log(
+      dim(
+        `Batch ${tag}: ${completed}/${tasks.length} completed` +
+          (paused ? `, ${paused} paused (use gemcatch continue)` : '') +
+          `, ${failed} failed.`
+      )
+    )
   );
 }
 
@@ -915,13 +1057,13 @@ const batch = program
   .option('--yes', 'confirm the agent cost without asking (required when stdin is not a TTY)')
   .option('--dry-run', 'parse and list what would be submitted; submit nothing')
   .option('--json', 'machine-readable output');
-addThinkingOption(batch);
+addModelConfigOptions(batch);
 addSourceOptions(batch)
   .description('submit many background tasks from a file, tagged as one batch')
   .action(async (file, opts, cmd) => {
     try {
       const agent = resolveAgentOpts(opts, cmd);
-      gemini.validateThinkingLevel(opts.thinkingLevel, agent ? null : opts.model, agent);
+      const cfg = resolveModelConfig(opts, agent ? null : opts.model, agent);
       const src = await sources.resolve(opts, agent);
       for (const w of src.warnings) console.error(`Note: ${w}`);
       const text = file === '-' ? await readStdin() : fs.readFileSync(file, 'utf8');
@@ -945,7 +1087,7 @@ addSourceOptions(batch)
           dry_run: true,
           agent: agent || null,
           ...(agent ? {} : { model: opts.model }),
-          ...(opts.thinkingLevel ? { thinking_level: opts.thinkingLevel } : {}),
+          ...modelConfigJson(cfg.thinkingLevel, cfg.maxOutputTokens),
           plan: !!opts.plan,
           prompts,
           ...sources.preview(src),
@@ -956,8 +1098,8 @@ addSourceOptions(batch)
             console.log(dryRunSpend(agent, prompts.length, opts.plan, src));
           } else {
             for (const line of sources.describe(src)) console.log(line);
-            const think = opts.thinkingLevel ? ` (thinking: ${opts.thinkingLevel})` : '';
-            console.log(`Batch ${tag}${think}: ${prompts.length} prompt(s) would be submitted:`);
+            const label = modelConfigLabel(cfg.thinkingLevel, cfg.maxOutputTokens);
+            console.log(`Batch ${tag}${label}: ${prompts.length} prompt(s) would be submitted:`);
             for (const p of prompts) console.log(`  ${snippet(p)}`);
           }
         });
@@ -981,7 +1123,8 @@ addSourceOptions(batch)
           tag,
           kind: opts.plan ? 'plan' : 'task',
           collaborativePlanning: planning,
-          thinkingLevel: opts.thinkingLevel,
+          thinkingLevel: cfg.thinkingLevel,
+          maxOutputTokens: cfg.maxOutputTokens,
           ...sourceColumns(src, attached.record),
         });
         try {
@@ -990,10 +1133,11 @@ addSourceOptions(batch)
             agent,
             systemInstruction: opts.system,
             collaborativePlanning: planning,
-            thinkingLevel: opts.thinkingLevel,
+            thinkingLevel: cfg.thinkingLevel,
+            maxOutputTokens: cfg.maxOutputTokens,
             ...sourceArgs(src, attached.items),
           });
-          store.setInteraction(id, r.interactionId, r.status);
+          recordSubmitResult(id, r);
           return { id, interaction_id: r.interactionId, status: r.status, prompt };
         } catch (err) {
           store.setStatus(id, 'failed', { error: err.message });
@@ -1014,10 +1158,11 @@ addSourceOptions(batch)
 
       emit(opts.json, { tag, submitted, failed }, () => {
         console.log(`Batch ${tag}: submitted ${submitted.length} task(s)` + (failed.length ? `, ${failed.length} failed` : '') + '.');
+        const statusWidth = Math.max(16, ...results.map((r) => (r.status || PENDING).length));
         for (const r of results) {
           const status = r.status || PENDING;
           // Pad before colouring: ANSI codes would break the column width.
-          const pad = ' '.repeat(Math.max(0, 16 - status.length));
+          const pad = ' '.repeat(Math.max(0, statusWidth - status.length));
           console.log(`${r.id}  ${colorStatus(status)}${pad} ${snippet(r.prompt)}`);
         }
         if (opts.plan) {
@@ -1072,10 +1217,13 @@ program
       // text stores `''`, which is exactly the case the cache must still serve
       // -- re-polling it would 404 after 24h, the very thing we cache to avoid.
       if (isSuccess(task.status) && task.result != null && !opts.raw) return printResult(task, cachedResult(task), opts.json);
+      if (isResumable(task.status) && task.result != null && !opts.raw) return printResumable(task, cachedResult(task), opts.json);
       const r = await refresh(task);
       if (opts.raw) return console.log(maskRaw(r.raw, task));
       if (isSuccess(r.status)) {
         printResult(task, r, opts.json);
+      } else if (isResumable(r.status)) {
+        printResumable(task, r, opts.json);
       } else if (isDone(r.status)) {
         emit(opts.json, { id: task.id, status: r.status, error: r.text || null }, () =>
           console.log(`Task ${task.id}: ${colorStatus(r.status)}${r.text ? `\n${r.text}` : ''}`)
@@ -1138,7 +1286,7 @@ program
 
 // Follow-up questions on completed Deep Research reports or model tasks run
 // with a model (not an agent) and chain via previous_interaction_id.
-addThinkingOption(
+addModelConfigOptions(
   program
     .command('followup')
     .argument('<id>', 'completed task or report id')
@@ -1159,23 +1307,23 @@ addThinkingOption(
       }
       parent = needFollowupTarget(idArg);
       const model = opts.model || parent.model || gemini.DEFAULT_MODEL;
-      gemini.validateThinkingLevel(opts.thinkingLevel, model, null);
+      const cfg = resolveModelConfig(opts, model, null);
       if (opts.dryRun) {
         emit(
           opts.json,
           {
             dry_run: true,
             model,
-            ...(opts.thinkingLevel ? { thinking_level: opts.thinkingLevel } : {}),
+            ...modelConfigJson(cfg.thinkingLevel, cfg.maxOutputTokens),
             kind: 'followup',
             parent_id: parent.id,
             previous_interaction_id: parent.interaction_id,
             input: text,
           },
           () => {
-            const think = opts.thinkingLevel ? ` (thinking: ${opts.thinkingLevel})` : '';
+            const label = modelConfigLabel(cfg.thinkingLevel, cfg.maxOutputTokens);
             console.log(
-              `Would submit follow-up on ${parent.id} to ${model}${think}: ${snippet(text)}. Nothing submitted (--dry-run).`
+              `Would submit follow-up on ${parent.id} to ${model}${label}: ${snippet(text)}. Nothing submitted (--dry-run).`
             );
           }
         );
@@ -1189,14 +1337,16 @@ addThinkingOption(
         kind: 'followup',
         parentId: parent.id,
         previousInteractionId: parent.interaction_id,
-        thinkingLevel: opts.thinkingLevel,
+        thinkingLevel: cfg.thinkingLevel,
+        maxOutputTokens: cfg.maxOutputTokens,
       });
       const r = await gemini.submit(text, {
         model,
         previousInteractionId: parent.interaction_id,
-        thinkingLevel: opts.thinkingLevel,
+        thinkingLevel: cfg.thinkingLevel,
+        maxOutputTokens: cfg.maxOutputTokens,
       });
-      store.setInteraction(id, r.interactionId, r.status);
+      recordSubmitResult(id, r);
       if (opts.watch) {
         if (!opts.json) console.error(edim(`Task ${id} submitted (follows up ${parent.id}).`));
         await watchTask(store.getTask(id), DEFAULT_POLL_MS, opts.json);
@@ -1210,6 +1360,123 @@ addThinkingOption(
     } catch (err) {
       markSubmitFailure(id, err);
       die(parent ? expiredHint(err, parent) : err);
+    }
+  });
+
+// --- continue -------------------------------------------------------------
+
+async function submitContinuation(target, opts) {
+  let id;
+  try {
+    if (target.agent && opts.model) {
+      throw new Error(
+        `--model cannot be used when continuing an --agent task (${target.id} uses agent ${target.agent}).`
+      );
+    }
+    const model = opts.model || target.model || gemini.DEFAULT_MODEL;
+    const thinkingLevel = opts.thinkingLevel !== undefined ? opts.thinkingLevel : target.thinking_level || undefined;
+    const maxOutputTokens =
+      opts.maxOutputTokens !== undefined
+        ? opts.maxOutputTokens
+        : target.max_output_tokens != null
+          ? target.max_output_tokens
+          : undefined;
+    const cfg = resolveModelConfig({ thinkingLevel, maxOutputTokens }, target.agent ? null : model, target.agent, {
+      quiet: !!opts.quiet,
+    });
+    const src = target.agent ? storedSources(target) : { tools: undefined, files: [], visualization: undefined };
+    if (opts.dryRun) {
+      emit(
+        opts.json,
+        {
+          dry_run: true,
+          ...(target.agent ? { agent: target.agent } : { model }),
+          ...modelConfigJson(cfg.thinkingLevel, cfg.maxOutputTokens),
+          kind: 'continuation',
+          parent_id: target.id,
+          previous_interaction_id: target.interaction_id,
+          continuation_token: target.continuation_token,
+          ...sources.preview(src),
+        },
+        () => {
+          if (target.agent) console.log(dryRunSpend(target.agent, 1, false, src));
+          else {
+            const label = modelConfigLabel(cfg.thinkingLevel, cfg.maxOutputTokens);
+            console.log(`Would continue ${target.id} on ${model}${label}. Nothing submitted (--dry-run).`);
+          }
+        }
+      );
+      return null;
+    }
+    warnExpiredUploads(target);
+    if (target.agent) await confirmSpend(target.agent, 1, opts, false, src);
+    const rootPrompt = chainRoot(target).prompt;
+    id = store.createTask({
+      prompt: rootPrompt,
+      model: target.agent ? null : model,
+      agent: target.agent,
+      systemInstruction: target.system_instruction,
+      tag: target.tag,
+      kind: 'continuation',
+      parentId: target.id,
+      previousInteractionId: target.interaction_id,
+      thinkingLevel: cfg.thinkingLevel,
+      maxOutputTokens: cfg.maxOutputTokens,
+      ...sourceColumns(src),
+    });
+    const r = await gemini.submit(rootPrompt, {
+      model: target.agent ? undefined : model,
+      agent: target.agent,
+      systemInstruction: target.system_instruction,
+      previousInteractionId: target.interaction_id,
+      continuationToken: target.continuation_token,
+      thinkingLevel: cfg.thinkingLevel,
+      maxOutputTokens: cfg.maxOutputTokens,
+      ...sourceArgs(src),
+    });
+    recordSubmitResult(id, r, target);
+    return { id, r };
+  } catch (err) {
+    markSubmitFailure(id, err);
+    throw expiredHint(err, target);
+  }
+}
+
+addModelConfigOptions(
+  program
+    .command('continue')
+    .argument('<id>', 'paused task id (requires_continuation)')
+    .option('-m, --model <id>', `model to use (default: parent model or ${gemini.DEFAULT_MODEL})`)
+    .option('-w, --watch', 'wait for completion, auto-continuing additional hops if needed')
+    .option('--yes', 'confirm agent cost without asking when continuing an agent run')
+    .option('--dry-run', 'show what would be submitted; submit nothing')
+    .option('--json', 'machine-readable output')
+)
+  .description('resume a paused Long Decode task using previous_interaction_id and continuation_token')
+  .action(async (idArg, opts) => {
+    let target;
+    try {
+      target = needContinuationTarget(idArg);
+      const sent = await submitContinuation(target, opts);
+      if (!sent) return;
+      if (opts.watch) {
+        if (!opts.json) console.error(edim(`Task ${sent.id} submitted (continues ${target.id}).`));
+        await watchTask(store.getTask(sent.id), DEFAULT_POLL_MS, opts.json, {
+          autoContinue: true,
+          model: opts.model,
+          thinkingLevel: opts.thinkingLevel,
+          maxOutputTokens: opts.maxOutputTokens,
+          yes: opts.yes,
+        });
+        return;
+      }
+      emit(
+        opts.json,
+        { id: sent.id, interaction_id: sent.r.interactionId, status: sent.r.status, kind: 'continuation', parent_id: target.id },
+        () => console.log(`Task ${sent.id} submitted (continues ${target.id}). Run: gemcatch get ${sent.id} when ready.`)
+      );
+    } catch (err) {
+      die(err);
     }
   });
 
@@ -1287,6 +1554,8 @@ program
     // suffix is version noise in a table (the full id is in --json and in stats).
     const showAgent = tasks.some((t) => t.agent);
     const showKind = tasks.some((t) => t.kind && t.kind !== 'task');
+    const statusWidth = Math.max(16, ...tasks.map((t) => (t.status || PENDING).length));
+    const statusHead = 'STATUS'.padEnd(statusWidth + 1);
     const kindWidth = showKind ? Math.max(7, ...tasks.map((t) => (t.kind || 'task').length)) : 0;
     const kindHead = showKind ? `${'KIND'.padEnd(kindWidth)} ` : '';
     const shortAgent = (a) => (a ? a.replace(/-preview-\d{2}-\d{4}$/, '') : '-');
@@ -1294,12 +1563,12 @@ program
     const srcWidth = Math.max(...[...used.values()].map((u) => u.length));
     const srcHead = srcWidth ? `${'SOURCES'.padEnd(Math.max(7, srcWidth))} ` : '';
     console.log(
-      dim(`ID        AGE   STATUS           ${kindHead}${showAgent ? 'AGENT              ' : ''}${srcHead}PROMPT`)
+      dim(`ID        AGE   ${statusHead}${kindHead}${showAgent ? 'AGENT              ' : ''}${srcHead}PROMPT`)
     );
     for (const { task: t, depth } of chainOrder(tasks)) {
       const status = t.status || PENDING;
       // Pad before colouring: ANSI codes would break the column width.
-      const pad = ' '.repeat(Math.max(0, 16 - status.length));
+      const pad = ' '.repeat(Math.max(0, statusWidth - status.length));
       const kindCol = showKind ? `${(t.kind || 'task').padEnd(kindWidth)} ` : '';
       const agentCol = showAgent ? `${shortAgent(t.agent).padEnd(18)} ` : '';
       const srcCol = srcWidth ? `${(used.get(t.id) || '-').padEnd(Math.max(7, srcWidth))} ` : '';
@@ -1471,7 +1740,12 @@ async function syncPass() {
   return mapLimit(store.activeTasks(), 4, async (t) => {
     try {
       const r = await refresh(t);
-      return { id: t.id, status: r.status, changed: r.status !== t.status };
+      return {
+        id: t.id,
+        status: r.status,
+        changed: r.status !== t.status,
+        ...(isResumable(r.status) ? { continue: `gemcatch continue ${t.id}` } : {}),
+      };
     } catch (err) {
       return { id: t.id, status: t.status, error: err.message, changed: false };
     }
@@ -1490,7 +1764,8 @@ program
     }
     emit(opts.json, { refreshed: results }, () => {
       for (const r of results) {
-        console.log(`${r.id}  ${colorStatus(r.status)}${r.error ? `  ${dim(r.error)}` : ''}`);
+        const tail = r.error ? `  ${dim(r.error)}` : r.continue ? `  ${dim(r.continue)}` : '';
+        console.log(`${r.id}  ${colorStatus(r.status)}${tail}`);
       }
       const done = results.filter((r) => isDone(r.status)).length;
       console.log(dim(`\n${results.length} refreshed, ${done} finished.`));
@@ -1552,11 +1827,16 @@ program
       for (const r of pass) {
         if (!r.changed && !r.error) continue;
         if (opts.json) {
-          event({ event: r.error ? 'error' : 'update', id: r.id, status: r.status, error: r.error || null });
+          event({
+            event: r.error ? 'error' : 'update',
+            id: r.id,
+            status: r.status,
+            error: r.error || null,
+            ...(r.continue ? { continue: r.continue } : {}),
+          });
         } else {
-          console.error(
-            edim(`[${hhmmss()}] ${r.id}: `) + ecolorStatus(r.status) + (r.error ? `  ${edim(r.error)}` : '')
-          );
+          const tail = r.error ? `  ${edim(r.error)}` : r.continue ? `  ${edim(r.continue)}` : '';
+          console.error(edim(`[${hhmmss()}] ${r.id}: `) + ecolorStatus(r.status) + tail);
         }
       }
 
@@ -1584,13 +1864,15 @@ program
 
 // --- watch ----------------------------------------------------------------
 
-async function watchTask(task, intervalMs, json) {
+async function watchTask(task, intervalMs, json, opts) {
+  let cur = task;
   let last = null;
   let fails = 0;
+  let hops = 0;
   for (;;) {
     let r;
     try {
-      r = await refresh(task);
+      r = await refresh(cur);
       fails = 0; // a clean poll resets the failure run
     } catch (err) {
       // A poll error must not sink a live task: keep its old status and try
@@ -1600,8 +1882,8 @@ async function watchTask(task, intervalMs, json) {
       // returns a terminal status, handled below.)
       fails += 1;
       if (fails >= WATCH_MAX_FAILS) {
-        const msg = `Gave up watching ${task.id} after ${fails} consecutive poll failures: ${err.message}`;
-        emit(json, { id: task.id, status: task.status, error: msg }, () => console.error(edim(msg)));
+        const msg = `Gave up watching ${cur.id} after ${fails} consecutive poll failures: ${err.message}`;
+        emit(json, { id: cur.id, status: cur.status, error: msg }, () => console.error(edim(msg)));
         process.exitCode = 1;
         return;
       }
@@ -1611,13 +1893,38 @@ async function watchTask(task, intervalMs, json) {
     // Status chatter goes to stderr so `gemcatch watch x > out.txt` captures only
     // the result.
     if (r.status !== last && !json) {
-      console.error(edim(`[${new Date().toISOString().slice(11, 19)}] ${task.id}: `) + ecolorStatus(r.status));
+      console.error(edim(`[${new Date().toISOString().slice(11, 19)}] ${cur.id}: `) + ecolorStatus(r.status));
       last = r.status;
     }
-    if (isSuccess(r.status)) return printResult(task, r, json);
+    if (isSuccess(r.status)) return printResult(cur, r, json);
+    if (isResumable(r.status)) {
+      if (opts && opts.autoContinue && r.continuationToken) {
+        if (hops >= MAX_CONTINUATION_HOPS) {
+          const msg = `Stopped auto-continuing ${cur.id} after ${hops} auto-hop(s). Resume with: gemcatch continue ${cur.id}`;
+          emit(json, { ...resumablePayload(cur, r), error: msg }, () => console.error(msg));
+          process.exitCode = 1;
+          return;
+        }
+        hops += 1;
+        cur = store.getTask(cur.id);
+        const next = await submitContinuation(cur, {
+          model: opts.model,
+          thinkingLevel: opts.thinkingLevel,
+          maxOutputTokens: opts.maxOutputTokens,
+          yes: opts.yes,
+          quiet: true,
+        });
+        cur = store.getTask(next.id);
+        last = null;
+        if (!json) console.error(edim(`[${hhmmss()}] ${cur.parent_id} -> ${cur.id}: continuing...`));
+        if (!isDone(next.r.status)) await new Promise((r2) => setTimeout(r2, intervalMs));
+        continue;
+      }
+      return printResumable(cur, r, json);
+    }
     if (isDone(r.status)) {
-      emit(json, { id: task.id, status: r.status, error: r.text || null }, () => {
-        console.error(`Task ${task.id} ended: ${ecolorStatus(r.status)}`);
+      emit(json, { id: cur.id, status: r.status, error: r.text || null }, () => {
+        console.error(`Task ${cur.id} ended: ${ecolorStatus(r.status)}`);
         if (r.text) console.log(r.text);
       });
       process.exitCode = 1;
@@ -1631,6 +1938,8 @@ program
   .command('watch')
   .argument('<id>', 'task id')
   .option('-i, --interval <seconds>', 'poll interval', (v) => parseFloat(v))
+  .option('--continue', 'auto-continue paused requires_continuation hops until finished')
+  .option('--yes', 'confirm agent cost without asking if continuing an agent run')
   .option('--json', 'machine-readable output')
   .description('poll until the task finishes, then print the result')
   .action(async (id, opts) => {
@@ -1639,10 +1948,16 @@ program
       // Serve a completed result from cache -- present, not merely truthy, so an
       // empty-text completion is served instead of re-polled (and lost at 24h).
       if (isSuccess(task.status) && task.result != null) return printResult(task, cachedResult(task), opts.json);
+      if (isResumable(task.status) && task.result != null && !opts.continue) {
+        return printResumable(task, cachedResult(task), opts.json);
+      }
       if (opts.interval != null && (!Number.isFinite(opts.interval) || opts.interval <= 0)) {
         return die(new Error(`--interval must be a positive number of seconds (got ${opts.interval})`));
       }
-      await watchTask(task, opts.interval ? opts.interval * 1000 : DEFAULT_POLL_MS, opts.json);
+      await watchTask(task, opts.interval ? opts.interval * 1000 : DEFAULT_POLL_MS, opts.json, {
+        autoContinue: !!opts.continue,
+        yes: opts.yes,
+      });
     } catch (err) {
       die(err);
     }
@@ -1659,7 +1974,7 @@ program
     if (!task.interaction_id) return die(new Error(`Task ${task.id} was never submitted.`));
     if (isDone(task.status)) return die(new Error(`Task ${task.id} already ${task.status}.`));
     try {
-      const r = await gemini.cancel(task.interaction_id);
+      const r = await gemini.cancel(task.interaction_id, { isAgent: !!task.agent });
       store.setStatus(task.id, r.status);
       console.log(`Task ${task.id}: ${colorStatus(r.status)}`);
     } catch (err) {
@@ -1745,7 +2060,8 @@ program
       () => {
         console.log(`Store: ${store.DB_PATH}`);
         console.log(`Tasks: ${total}`);
-        for (const r of rows) console.log(`  ${colorStatus(r.status).padEnd(useColor ? 26 : 17)} ${r.n}`);
+        const statusCol = Math.max(17, ...rows.map((r) => r.status.length + 2));
+        for (const r of rows) console.log(`  ${colorStatus(r.status).padEnd(useColor ? statusCol + 9 : statusCol)} ${r.n}`);
         if (agents.length) {
           console.log('Agent runs:');
           for (const a of agents) console.log(`  ${a.agent.padEnd(34)} ${a.n}`);

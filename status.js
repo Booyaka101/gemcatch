@@ -5,7 +5,8 @@
  *
  * These mirror the InteractionStatus union in @google/genai
  * (dist/genai.d.ts): "in_progress" | "requires_action" | "completed" |
- * "failed" | "cancelled" | "incomplete" | "budget_exceeded".
+ * "failed" | "cancelled" | "incomplete" | "budget_exceeded" | "queued" |
+ * "requires_continuation".
  *
  * "pending" is ours alone: a row exists locally but the submit call has not
  * come back yet, so there is no interaction_id to poll.
@@ -16,13 +17,18 @@ const PENDING = 'pending';
 // Reached a final state. Polling one of these again tells you nothing new.
 const TERMINAL = Object.freeze(['completed', 'failed', 'cancelled', 'incomplete', 'budget_exceeded']);
 
-// Still moving. `gemcatch sync` refreshes exactly these.
-const ACTIVE = Object.freeze(['in_progress', 'requires_action']);
+// Paused at a single-hop token cap with a continuation_token. Polling the same
+// interaction_id tells you nothing new; `gemcatch continue` resumes the decode.
+const RESUMABLE = Object.freeze(['requires_continuation']);
 
-const TERMINAL_SET = new Set(TERMINAL);
+// Still moving. `gemcatch sync` refreshes exactly these.
+const ACTIVE = Object.freeze(['in_progress', 'queued', 'requires_action']);
+
+const DONE_SET = new Set(TERMINAL.concat(RESUMABLE));
+const RESUMABLE_SET = new Set(RESUMABLE);
 
 function isDone(status) {
-  return TERMINAL_SET.has(status);
+  return DONE_SET.has(status);
 }
 
 // Did the task finish with something worth reading?
@@ -30,4 +36,8 @@ function isSuccess(status) {
   return status === 'completed';
 }
 
-module.exports = { PENDING, TERMINAL, ACTIVE, isDone, isSuccess };
+function isResumable(status) {
+  return RESUMABLE_SET.has(status);
+}
+
+module.exports = { PENDING, TERMINAL, RESUMABLE, ACTIVE, isDone, isSuccess, isResumable };

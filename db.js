@@ -5,7 +5,8 @@ const os = require('os');
 const path = require('path');
 const crypto = require('crypto');
 const Database = require('better-sqlite3');
-const { PENDING, TERMINAL } = require('./status');
+const { PENDING, TERMINAL, RESUMABLE } = require('./status');
+const DONE = TERMINAL.concat(RESUMABLE);
 
 // GEMCATCH_HOME lets tests and power users relocate the store.
 const HOME = process.env.GEMCATCH_HOME || path.join(os.homedir(), '.gemcatch');
@@ -53,6 +54,9 @@ const MIGRATIONS = [
   ['images_json', 'TEXT'],
   // 0.7.0: thinking_level sent in generation_config (NULL when omitted).
   ['thinking_level', 'TEXT'],
+  // 0.8.0: Long Decode max_output_tokens and continuation_token (NULL when unused).
+  ['max_output_tokens', 'INTEGER'],
+  ['continuation_token', 'TEXT'],
 ];
 
 let _db = null;
@@ -98,10 +102,12 @@ function createTask(fields) {
     .prepare(
       'INSERT INTO tasks (id, prompt, status, created_at, updated_at, model, system_instruction, tag, agent, ' +
         'kind, parent_id, collaborative_planning, previous_interaction_id, ' +
-        'tools_json, attachments_json, visualization, images_json, thinking_level) ' +
+        'tools_json, attachments_json, visualization, images_json, thinking_level, ' +
+        'max_output_tokens, continuation_token) ' +
         'VALUES (@id, @prompt, @status, @now, @now, @model, @system_instruction, @tag, @agent, ' +
         '@kind, @parent_id, @collaborative_planning, @previous_interaction_id, ' +
-        '@tools_json, @attachments_json, @visualization, @images_json, @thinking_level)'
+        '@tools_json, @attachments_json, @visualization, @images_json, @thinking_level, ' +
+        '@max_output_tokens, @continuation_token)'
     )
     .run({
       id,
@@ -123,6 +129,8 @@ function createTask(fields) {
       visualization: t.visualization || null,
       images_json: t.imagesJson || null,
       thinking_level: t.thinkingLevel || null,
+      max_output_tokens: t.maxOutputTokens == null ? null : t.maxOutputTokens,
+      continuation_token: t.continuationToken || null,
     });
   return id;
 }
@@ -154,7 +162,7 @@ function setStatus(id, status, extra) {
   const e = extra || {};
   const sets = ['status = @status', 'updated_at = @now'];
   const params = { id, status, now: Date.now() };
-  for (const key of ['result', 'error', 'usage', 'citations', 'images_json']) {
+  for (const key of ['result', 'error', 'usage', 'citations', 'images_json', 'continuation_token']) {
     if (e[key] !== undefined) {
       sets.push(`${key} = @${key}`);
       params[key] = e[key];
@@ -188,14 +196,14 @@ function listTasks(opts) {
   return db().prepare(sql).all(params);
 }
 
-// In-flight tasks worth re-polling: submitted (we have an id) but not final.
+// In-flight tasks worth re-polling: submitted (we have an id) and still moving.
 function activeTasks() {
-  const marks = TERMINAL.map(() => '?').join(', ');
+  const marks = DONE.map(() => '?').join(', ');
   return db()
     .prepare(
       `SELECT * FROM tasks WHERE interaction_id IS NOT NULL AND status NOT IN (${marks}) ORDER BY created_at ASC`
     )
-    .all(...TERMINAL);
+    .all(...DONE);
 }
 
 function removeTask(id) {
@@ -204,10 +212,10 @@ function removeTask(id) {
 
 // Finished tasks older than `beforeMs`. Never touches in-flight work.
 function prunableTasks(beforeMs) {
-  const marks = TERMINAL.map(() => '?').join(', ');
+  const marks = DONE.map(() => '?').join(', ');
   return db()
     .prepare(`SELECT * FROM tasks WHERE status IN (${marks}) AND created_at < ? ORDER BY created_at ASC`)
-    .all(...TERMINAL, beforeMs);
+    .all(...DONE, beforeMs);
 }
 
 function removeMany(ids) {
