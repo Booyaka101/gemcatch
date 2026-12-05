@@ -7,6 +7,56 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-05
+
+### Added
+
+- **Office and OpenDocument attachments, with slicing.** `--attach` takes
+  `.docx`, `.doc`, `.dotx`, `.odt`, `.pptx`, `.ppt`, `.odp`, `.xlsx`, `.xls`
+  and `.ods` as `document` blocks with their official MIME types, next to PDF,
+  CSV and images. Plain-text and markup files (`.txt`, `.md`, `.rtf`, `.html`,
+  `.htm`, `.tsv`) still get the export hint.
+  - `--pages <start-end>` (or `<page>`, `<start>-`, `-<end>`) adds
+    `processing: {type: 'static', page_options: {start_page, end_page}}` to a
+    PDF, Word, ODT, PowerPoint or ODP attachment.
+  - `--sheet <index>` and `--cells <A1:Z99>` add
+    `processing: {type: 'static', spreadsheet_options: {sheet_index, visible_cells}}`
+    to an `.xlsx`, `.xls` or `.ods` attachment.
+  - A slice follows the `--attach` it applies to; with a single file it can
+    go anywhere. A slice that doesn't fit the file type (`--cells` on a PDF,
+    `--pages` on a spreadsheet), a malformed range, or a slice with no
+    `--attach` fails in one line before anything is read, uploaded or billed.
+- **`--attach` on model runs.** Attachments and slices now work on `research`
+  and `batch` without `--agent`, with the same inline-or-upload planning and
+  URL masking. `--mcp`, `--mcp-*`, `--file-search`, `--no-web` and
+  `--visualize` remain agent-only.
+- **`--thinking-level`** on `research`, `batch` and `followup`: `low`,
+  `medium`, `high` or `xhigh`, and `minimal` on Gemini 3.x models other than
+  3.8 Flash. Sent as `generation_config.thinking_level` and stored with the
+  task. It is refused with `--agent`, since agents take no generation config.
+- **`gemcatch followup <id> "<instruction>"`** (`-m`, `--thinking-level`,
+  `-w`, `--json`, `--dry-run`) asks a follow-up of any finished task or Deep
+  Research report with a model turn over `previous_interaction_id`. The model
+  defaults to the parent's, or `gemini-4-hydrogen` for an agent report. A plan
+  nobody approved is refused, an approved plan is routed to its report, and an
+  expired interaction gets the retention note instead of a bare 404. The row
+  is stored as `kind = 'followup'` under its parent, and `list` and `export`
+  keep it there.
+- Additive schema migration: a nullable `thinking_level` column. A 0.6.x
+  `tasks.db` upgrades in place.
+
+### Changed
+
+- The default model is now **`gemini-4-hydrogen`** (GA on 2026-11-12, free
+  tier), replacing `gemini-3.5-flash-lite`. `GEMCATCH_MODEL` and `--model`
+  override it as before.
+
+### Fixed
+
+- `GEMCATCH_BASE_URL` was ignored on the default SDK transport, so a proxy or
+  gateway only took effect together with `GEMCATCH_FORCE_REST=1`. Setting it
+  now routes every call through REST to that endpoint.
+
 ## [0.6.1] - 2026-10-19
 
 ### Changed
@@ -337,7 +387,9 @@ seen a task complete, the text is cached locally and survives that expiry — bu
 something has to poll inside that window for it to be seen at all, which is what
 `gemcatch daemon` exists to do.
 
-[Unreleased]: https://github.com/Booyaka101/gemcatch/compare/v0.6.0...HEAD
+[Unreleased]: https://github.com/Booyaka101/gemcatch/compare/v0.7.0...HEAD
+[0.7.0]: https://github.com/Booyaka101/gemcatch/compare/v0.6.1...v0.7.0
+[0.6.1]: https://github.com/Booyaka101/gemcatch/compare/v0.6.0...v0.6.1
 [0.6.0]: https://github.com/Booyaka101/gemcatch/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/Booyaka101/gemcatch/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/Booyaka101/gemcatch/compare/v0.3.0...v0.4.0
