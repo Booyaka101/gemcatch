@@ -140,13 +140,16 @@ const server = http.createServer((req, res) => {
       const input = body.input;
       if (typeof input !== 'string') {
         assert(Array.isArray(input) && input.length > 1, 'input is a string or a text block plus attachments');
-        assert(body.agent, 'attachments ride on an agent run');
         assert.strictEqual(input[0].type, 'text', 'the prompt comes first');
         assert.strictEqual(typeof input[0].text, 'string');
         for (const item of input.slice(1)) {
           assert(item.type === 'document' || item.type === 'image', `attachment type: ${item.type}`);
           assert.strictEqual(typeof item.mime_type, 'string', 'every attachment names its mime_type');
           assert(!!item.data !== !!item.uri, 'exactly one of data or uri');
+          if (item.processing !== undefined) {
+            assert.strictEqual(item.type, 'document', 'processing applies only to document blocks');
+            assert.strictEqual(item.processing.type, 'static', 'processing.type must be static');
+          }
           if (item.uri && item.uri.includes('/v1beta/files/')) {
             const f = uploads.get(item.uri.split('/v1beta/')[1]);
             assert(f && f.state === 'ACTIVE', 'an uploaded file is referenced only once ACTIVE');
@@ -197,11 +200,19 @@ const server = http.createServer((req, res) => {
         }
         if ('visualization' in cfg) assert(['auto', 'off'].includes(cfg.visualization), 'visualization per the docs');
       }
+      if (body.generation_config !== undefined) {
+        assert(body.model, 'generation_config applies to model runs');
+        if (body.generation_config.thinking_level !== undefined) {
+          assert(
+            ['low', 'medium', 'high', 'xhigh', 'minimal'].includes(body.generation_config.thinking_level),
+            `valid thinking_level: ${body.generation_config.thinking_level}`
+          );
+        }
+      }
       // A continuation names the interaction it follows. One the server can no
       // longer resolve -- dropped after the retention window -- is a 404, which
-      // is exactly what an approve of an expired plan must not walk into.
+      // is exactly what an approve/followup of an expired turn must not walk into.
       if (body.previous_interaction_id !== undefined) {
-        assert(body.agent, 'a continuation is an agent run');
         if (!interactions.has(body.previous_interaction_id)) {
           prevRejects += 1;
           return send(404, {
@@ -227,6 +238,7 @@ const server = http.createServer((req, res) => {
         hardFailLeft: /HARDFAIL/.test(prompt) ? Infinity : /WATCHWEDGE/.test(prompt) ? 4 : 0,
         model: body.model,
         agent: body.agent,
+        generationConfig: body.generation_config,
         planning: !!(cfg && cfg.collaborative_planning),
         previousInteractionId: body.previous_interaction_id,
         // BUDGETPAUSE mimics a max_total_tokens cap being hit: the agent run
@@ -372,6 +384,8 @@ From ${cited}.`;
     return send(200, {
       id: idPart,
       status: 'completed',
+      ...(it.previousInteractionId ? { previous_interaction_id: it.previousInteractionId } : {}),
+      ...(it.generationConfig ? { generation_config: it.generationConfig } : {}),
       usage: { total_tokens: 42 },
       steps: [
         { type: 'user_input', content: [{ type: 'text', text: it.prompt || 'echoed prompt' }] },
@@ -627,8 +641,8 @@ async function submit(prompt, args, extra) {
 
   // ---- default model ----
   const dflt = JSON.parse(await out(['research', 'default model', '--json']));
-  assert.strictEqual(interactions.get(dflt.interaction_id).model, 'gemini-3.5-flash-lite', 'default model');
-  ok('default model is gemini-3.5-flash-lite (GA since 2026-07-21)');
+  assert.strictEqual(interactions.get(dflt.interaction_id).model, 'gemini-4-hydrogen', 'default model');
+  ok('default model is gemini-4-hydrogen (GA since 2026-11-12)');
 
   // ---- stdin + --file ----
   const viaStdin = idOf(await out(['research', '-'], { stdin: 'prompt from stdin' }));
@@ -1699,21 +1713,21 @@ async function submit(prompt, args, extra) {
       return p;
     };
 
-    // ---- a plain run is byte-for-byte what 0.5.0 sent ----
+    // ---- a plain run has no agent_config, tools, or generation_config ----
     const snapEnv = { GEMCATCH_HOME: path.join(HOME, 'snapshot'), GEMCATCH_MODEL: '' };
     await cli(['research', 'plain model question'], { env: snapEnv });
     await cli(['research', 'plain agent question', '--agent', 'deep-research', '--yes'], { env: snapEnv });
     assert.strictEqual(
       sentFor('plain model question').raw,
-      '{"model":"gemini-3.5-flash-lite","input":"plain model question","background":true}'
+      '{"model":"gemini-4-hydrogen","input":"plain model question","background":true}'
     );
     assert.strictEqual(
       sentFor('plain agent question').raw,
       '{"agent":"deep-research-preview-04-2026","input":"plain agent question","background":true}'
     );
-    ok('snapshot: a plain model run and a plain agent run send exactly the 0.5.0 request body');
+    ok('snapshot: a plain model run and a plain agent run omit optional config/tool fields');
 
-    // ---- every source flag needs --agent, and says so in one line ----
+    // ---- agent-only flags need --agent, and say so in one line ----
     const naEnv = { GEMCATCH_HOME: path.join(HOME, 'no-agent') };
     const needsAgent = [
       ['--mcp', 'https://mcp.example.com/mcp'],
@@ -1722,7 +1736,6 @@ async function submit(prompt, args, extra) {
       ['--mcp-name', 'crm'],
       ['--file-search', 'my-store'],
       ['--no-web'],
-      ['--attach', csv],
       ['--visualize'],
     ];
     for (const flag of needsAgent) {
@@ -1734,7 +1747,7 @@ async function submit(prompt, args, extra) {
     const naBatch = await failOf(['batch', '-', '--visualize'], { env: naEnv, stdin: 'one\n' });
     assert(oneLine(naBatch).startsWith('Error: --visualize needs --agent'), 'batch rejects it the same way');
     assert.strictEqual(taskCount(naEnv.GEMCATCH_HOME), 0, 'a rejected flag writes nothing');
-    ok('--mcp, --mcp-*, --file-search, --no-web, --attach and --visualize without --agent: one line naming the flag');
+    ok('--mcp, --mcp-*, --file-search, --no-web and --visualize without --agent: one line naming the flag');
 
     // ---- each flag alone ----
     const srcEnv = { GEMCATCH_HOME: path.join(HOME, 'sources') };
@@ -1979,13 +1992,13 @@ async function submit(prompt, args, extra) {
     const badEnv = { GEMCATCH_HOME: path.join(HOME, 'bad-sources') };
     const notes = path.join(files, 'notes.txt');
     fs.writeFileSync(notes, 'hello');
-    const sheet = path.join(files, 'sheet.xlsx');
-    fs.writeFileSync(sheet, 'PK');
+    const tsv = path.join(files, 'table.tsv');
+    fs.writeFileSync(tsv, 'a\tb\n1\t2\n');
     const empty = path.join(files, 'empty.csv');
     fs.writeFileSync(empty, '');
     const badCases = [
-      [['--attach', notes], /unsupported file type '\.txt'; export it as PDF first; supported: \.pdf \.csv \.png/],
-      [['--attach', sheet], /unsupported file type '\.xlsx'; export it as CSV first/],
+      [['--attach', notes], /unsupported file type '\.txt'; export it as PDF first; supported: \.pdf \.csv/],
+      [['--attach', tsv], /unsupported file type '\.tsv'; export it as CSV first/],
       [['--attach', 'ftp://u:SEKRIT-pw@example.com/a.pdf?sig=SEKRIT-123'], /--attach ftp:\/\/\*\*\*:\*\*\*@example\.com\/a\.pdf\?\*\*\*: only local files/],
       [['--attach', path.join(files, 'missing.pdf')], /missing\.pdf: no such file/],
       [['--attach', files], /not a file/],
@@ -2348,6 +2361,338 @@ async function submit(prompt, args, extra) {
     ok('a v0.5.0 tasks.db migrates to 0.6.0: new columns NULL, old rows behave as before');
 
     for (const p of [big, one, late, pdfHalf, csvHalf, tinyPdf, bigPdf, brokenPdf]) fs.rmSync(p, { force: true });
+
+    // ======================================================================
+    // Gemini 4 Hydrogen, Office/OpenDocument slicing, model --attach, followup (0.7.0)
+    // ======================================================================
+
+    // ---- All 10 Office & OpenDocument extensions resolve with official MIMEs ----
+    const expectedOffice = {
+      '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+      '.doc': 'application/msword',
+      '.dotx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.template',
+      '.odt': 'application/vnd.oasis.opendocument.text',
+      '.pptx': 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+      '.ppt': 'application/vnd.ms-powerpoint',
+      '.odp': 'application/vnd.oasis.opendocument.presentation',
+      '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      '.xls': 'application/vnd.ms-excel',
+      '.ods': 'application/vnd.oasis.opendocument.spreadsheet',
+    };
+    const officeFiles = {};
+    for (const [ext, mime] of Object.entries(expectedOffice)) {
+      const fp = path.join(files, `sample${ext}`);
+      fs.writeFileSync(fp, `fake-${ext}`);
+      officeFiles[ext] = fp;
+      assert.deepStrictEqual(sources.MIME_BY_EXT[ext], ['document', mime], `MIME_BY_EXT for ${ext}`);
+      const planned = await sources.planAttachments([fp]);
+      assert.strictEqual(planned[0].type, 'document');
+      assert.strictEqual(planned[0].mime_type, mime);
+      assert.strictEqual(planned[0].via, 'inline');
+    }
+    const pptxUrlPlan = await sources.planAttachments(['https://example.com/deck'], headWith(expectedOffice['.pptx']));
+    assert.strictEqual(pptxUrlPlan[0].mime_type, expectedOffice['.pptx']);
+    ok('all 10 Office and OpenDocument extensions map to official MIME types as document');
+
+    // ---- Model-run --attach + slicing + thinking_level (worked example) ----
+    const v07Env = { GEMCATCH_HOME: path.join(HOME, 'v070'), GEMCATCH_MODEL: '' };
+    const q4Deck = officeFiles['.pptx'];
+    const deckDry = await out(
+      ['research', 'Summarize deck risks', '--attach', q4Deck, '--pages', '1-10', '--thinking-level', 'high', '--dry-run'],
+      { env: v07Env }
+    );
+    assert(
+      /Attachments: .*sample\.pptx \(inline, 1 KB, pages 1-10\)/.test(deckDry) &&
+        /Would submit to gemini-4-hydrogen \(thinking: high\)/.test(deckDry),
+      deckDry
+    );
+    assert.strictEqual(taskCount(v07Env.GEMCATCH_HOME), 0, 'model dry-run writes nothing');
+
+    const deckDryJson = JSON.parse(
+      await out(
+        ['research', 'Summarize deck risks', '--attach', q4Deck, '--pages', '1-10', '--thinking-level', 'high', '--dry-run', '--json'],
+        { env: v07Env }
+      )
+    );
+    assert.strictEqual(deckDryJson.model, 'gemini-4-hydrogen');
+    assert.strictEqual(deckDryJson.thinking_level, 'high');
+    assert.deepStrictEqual(deckDryJson.attachments[0].processing, {
+      type: 'static',
+      page_options: { start_page: 1, end_page: 10 },
+    });
+
+    const deckRun = await cli(
+      ['research', 'Summarize deck risks', '--attach', q4Deck, '--pages', '1-10', '--thinking-level', 'high'],
+      { env: v07Env }
+    );
+    const deckId = idOf(deckRun.stdout);
+    assert(deckId, `model-run --attach should submit: ${deckRun.stdout}`);
+    sent = sentFor('Summarize deck risks').json;
+    assert.deepStrictEqual(sent, {
+      model: 'gemini-4-hydrogen',
+      input: [
+        { type: 'text', text: 'Summarize deck risks' },
+        {
+          type: 'document',
+          data: b64(q4Deck),
+          mime_type: expectedOffice['.pptx'],
+          processing: { type: 'static', page_options: { start_page: 1, end_page: 10 } },
+        },
+      ],
+      background: true,
+      generation_config: { thinking_level: 'high' },
+    });
+    const deckRow = qget(v07Env.GEMCATCH_HOME, 'SELECT model, agent, thinking_level, attachments_json FROM tasks WHERE id = ?', deckId);
+    assert.strictEqual(deckRow.model, 'gemini-4-hydrogen');
+    assert.strictEqual(deckRow.agent, null);
+    assert.strictEqual(deckRow.thinking_level, 'high');
+    assert.deepStrictEqual(JSON.parse(deckRow.attachments_json)[0].processing, {
+      type: 'static',
+      page_options: { start_page: 1, end_page: 10 },
+    });
+
+    // Multi-attachment positional slicing + spreadsheet slicing + large Office upload on model run
+    const sheetXlsx = officeFiles['.xlsx'];
+    const bigDocx = sized('big-contract.docx', sources.INLINE_LIMIT);
+    await cli(
+      [
+        'research', 'multi slice model',
+        '--attach', q4Deck, '--pages', '3',
+        '--attach', sheetXlsx, '--sheet', '2', '--cells', 'a1:z99',
+        '--attach', bigDocx, '--pages', '2-5',
+      ],
+      { env: v07Env }
+    );
+    sent = sentFor('multi slice model').json;
+    assert.strictEqual(sent.model, 'gemini-4-hydrogen');
+    assert.deepStrictEqual(sent.input[1].processing, { type: 'static', page_options: { start_page: 3, end_page: 3 } });
+    assert.deepStrictEqual(sent.input[2].processing, {
+      type: 'static',
+      spreadsheet_options: { sheet_index: 2, visible_cells: 'A1:Z99' },
+    });
+    assert(sent.input[3].uri && !sent.input[3].data, 'oversized .docx goes via Files API on model run');
+    assert.strictEqual(sent.input[3].mime_type, expectedOffice['.docx']);
+    assert.deepStrictEqual(sent.input[3].processing, { type: 'static', page_options: { start_page: 2, end_page: 5 } });
+    fs.rmSync(bigDocx, { force: true });
+
+    // Leading slice on a single --attach works, and model batch uploads --attach once + sends thinking_level
+    await cli(['research', 'leading slice', '--pages', '2-4', '--attach', officeFiles['.odp']], { env: v07Env });
+    assert.deepStrictEqual(sentFor('leading slice').json.input[1].processing, {
+      type: 'static',
+      page_options: { start_page: 2, end_page: 4 },
+    });
+    const mBatchUploadsBefore = uploads.size;
+    await cli(
+      ['batch', '-', '--attach', sheetXlsx, '--sheet', '1', '--cells', 'B2:D10', '--thinking-level', 'medium', '-t', 'mbatch'],
+      { env: v07Env, stdin: 'mbatch one\nmbatch two\n' }
+    );
+    assert.strictEqual(uploads.size - mBatchUploadsBefore, 1, 'model batch uploads once');
+    for (const p of ['mbatch one', 'mbatch two']) {
+      sent = sentFor(p).json;
+      assert.strictEqual(sent.model, 'gemini-4-hydrogen');
+      assert.deepStrictEqual(sent.generation_config, { thinking_level: 'medium' });
+      assert.deepStrictEqual(sent.input[1].processing, {
+        type: 'static',
+        spreadsheet_options: { sheet_index: 1, visible_cells: 'B2:D10' },
+      });
+    }
+    ok('model-run --attach (inline, upload, batch), positional slicing, and thinking_level serialize accurately');
+
+    // ---- Slicing and thinking_level validation errors ----
+    const smallPdf = path.join(files, 'tiny-slice.pdf');
+    fs.writeFileSync(smallPdf, '%PDF-1.4');
+    const sliceErrs = [
+      [['--attach', smallPdf, '--cells', 'A1:Z99'], /--cells applies only to spreadsheets/],
+      [['--attach', smallPdf, '--sheet', '1'], /--sheet applies only to spreadsheets/],
+      [['--attach', csv, '--cells', 'A1:B2'], /--cells applies only to spreadsheets/],
+      [['--attach', sheetXlsx, '--pages', '1-5'], /--pages applies only to PDF, Word, or presentation documents/],
+      [['--attach', officeFiles['.ods'], '--pages', '1-2'], /--pages applies only to PDF, Word, or presentation documents/],
+      [['--attach', png, '--pages', '1-2'], /--pages applies only to PDF, Word, or presentation documents/],
+      [['--pages', '1-5'], /--pages needs --attach/],
+      [['--sheet', '1'], /--sheet needs --attach/],
+      [['--cells', 'A1:B2'], /--cells needs --attach/],
+      [['--attach', smallPdf, '--pages', '0-5'], /positive integers/],
+      [['--attach', smallPdf, '--pages', '5-2'], /end page \(2\) must be >= start page \(5\)/],
+      [['--attach', smallPdf, '--pages', 'abc'], /--pages needs <start-end>/],
+      [['--attach', sheetXlsx, '--sheet', '0'], /positive 1-indexed integer/],
+      [['--attach', sheetXlsx, '--sheet', 'abc'], /positive 1-indexed integer/],
+      [['--attach', sheetXlsx, '--cells', '1A'], /A1 cell or range/],
+      [['--attach', sheetXlsx, '--cells', 'Z1:A1'], /inverted/],
+      [['--pages', '1-2', '--attach', smallPdf, '--attach', q4Deck], /applies to the --attach before it/],
+      [['--attach', smallPdf, '--pages', '1-2', '--pages', '3-4'], /given twice/],
+      [['--thinking-level', 'minimal'], /minimal is not supported on gemini-4-hydrogen/],
+      [['-m', 'gemini-4-carbon', '--thinking-level', 'minimal'], /minimal is not supported on gemini-4-carbon/],
+      [['-m', 'gemini-3.8-flash', '--thinking-level', 'minimal'], /minimal is not supported on gemini-3\.8-flash/],
+      [['--agent', 'deep-research', '--yes', '--thinking-level', 'high'], /--thinking-level applies to model runs/],
+      [['--thinking-level', 'ultra'], /invalid/],
+    ];
+    const v07BadEnv = { GEMCATCH_HOME: path.join(HOME, 'v070-bad'), GEMCATCH_MODEL: '' };
+    for (const [args, re] of sliceErrs) {
+      const e = await failOf(['research', 'bad slice', ...args], { env: v07BadEnv });
+      assert(re.test(e.stderr), `${args.join(' ')}: ${e.stderr}`);
+    }
+    assert.strictEqual(taskCount(v07BadEnv.GEMCATCH_HOME), 0, 'validation errors write zero rows');
+    // minimal IS accepted on 3.x models
+    await cli(['research', 'minimal 3x', '-m', 'gemini-3.5-flash-lite', '--thinking-level', 'minimal'], { env: v07Env });
+    assert.deepStrictEqual(sentFor('minimal 3x').json.generation_config, { thinking_level: 'minimal' });
+    ok('incompatible slices, malformed ranges, and invalid thinking_level combinations fail cleanly');
+
+    // ---- v0.6.0 -> 0.7.0 DB migration ----
+    const v060 = path.join(HOME, 'v060');
+    fs.mkdirSync(v060, { recursive: true });
+    const v060Db = new Database(path.join(v060, 'tasks.db'));
+    v060Db.exec(
+      "CREATE TABLE tasks (id TEXT PRIMARY KEY, prompt TEXT, interaction_id TEXT, status TEXT DEFAULT 'pending', " +
+        'result TEXT, created_at INTEGER, model TEXT, system_instruction TEXT, tag TEXT, error TEXT, usage TEXT, ' +
+        'updated_at INTEGER, agent TEXT, citations TEXT, collaborative_planning INTEGER, previous_interaction_id TEXT, ' +
+        "kind TEXT DEFAULT 'task', parent_id TEXT, tools_json TEXT, attachments_json TEXT, visualization TEXT, images_json TEXT)"
+    );
+    v060Db
+      .prepare('INSERT INTO tasks (id, prompt, interaction_id, status, result, created_at, model, kind) VALUES (?,?,?,?,?,?,?,?)')
+      .run('pre07001', 'a 0.6.0 model task', 'int_legacy_m', 'completed', '0.6 answer', 100, 'gemini-3.5-flash-lite', 'task');
+    v060Db
+      .prepare('INSERT INTO tasks (id, prompt, interaction_id, status, result, created_at, agent, kind) VALUES (?,?,?,?,?,?,?,?)')
+      .run('pre07002', 'a 0.6.0 agent report', 'int_legacy_r', 'completed', '0.6 report', 200, 'deep-research-preview-04-2026', 'report');
+    v060Db.close();
+    // Put matching interactions on the mock server so followup works against migrated rows.
+    interactions.set('int_legacy_m', { status: 'completed', pollsLeft: 0, text: '0.6 answer', model: 'gemini-3.5-flash-lite' });
+    interactions.set('int_legacy_r', { status: 'completed', pollsLeft: 0, text: '0.6 report', agent: 'deep-research-preview-04-2026' });
+    const v060Rows = JSON.parse(await out(['list', '--json'], { env: { GEMCATCH_HOME: v060 } }));
+    assert.strictEqual(v060Rows.length, 2, 'every 0.6.0 row survives');
+    for (const r of v060Rows) assert.strictEqual(r.thinking_level, null, 'migrated rows default thinking_level to null');
+    const v060Fu = JSON.parse(await out(['followup', 'pre07001', 'migrate followup', '--json'], { env: { GEMCATCH_HOME: v060 } }));
+    assert.strictEqual(v060Fu.kind, 'followup');
+    assert.strictEqual(sentFor('migrate followup').json.model, 'gemini-3.5-flash-lite', 'followup on migrated task defaults to parent model');
+    ok('a v0.6.0 tasks.db migrates to 0.7.0 adding thinking_level without losing rows');
+
+    // ---- gemcatch followup: reports, tasks, plans, expiry, list & export ordering ----
+    const fuEnv = { GEMCATCH_HOME: path.join(HOME, 'followup'), GEMCATCH_MODEL: '' };
+    const fuPlanRun = await cli(
+      ['research', 'EU vs UK AI rules', '--agent', 'deep-research', '--plan', '--yes', '-t', 'fu'],
+      { env: fuEnv }
+    );
+    const fuPlanId = planIdOf(fuPlanRun.stdout);
+    await out(['watch', fuPlanId], { env: fuEnv });
+
+    // Unapproved plan is rejected
+    const fuUnapproved = await failOf(['followup', fuPlanId, 'should reject'], { env: fuEnv });
+    assert(/has not been approved yet/.test(fuUnapproved.stderr), fuUnapproved.stderr);
+
+    // Approve plan -> completed report
+    const fuApprove = await cli(['approve', fuPlanId, '--yes'], { env: fuEnv });
+    const fuReportId = approveIdOf(fuApprove.stdout);
+    // In-progress report is rejected
+    const fuInProg = await failOf(['followup', fuReportId, 'too early'], { env: fuEnv });
+    assert(/has not completed yet/.test(fuInProg.stderr), fuInProg.stderr);
+    await out(['watch', fuReportId], { env: fuEnv });
+
+    // Dry-run on completed report
+    const fuDry = await out(['followup', fuReportId, 'Focus only on EMEA margins', '--thinking-level', 'xhigh', '--dry-run'], { env: fuEnv });
+    assert(/Would submit follow-up on .* to gemini-4-hydrogen \(thinking: xhigh\)/.test(fuDry), fuDry);
+    const fuDryJson = JSON.parse(
+      await out(['followup', fuReportId, 'Focus only on EMEA margins', '--dry-run', '--json'], { env: fuEnv })
+    );
+    assert.strictEqual(fuDryJson.kind, 'followup');
+    assert.strictEqual(fuDryJson.parent_id, fuReportId);
+    assert.strictEqual(fuDryJson.model, 'gemini-4-hydrogen');
+
+    // Follow-up directly on report (no -m -> defaults to gemini-4-hydrogen since report has no model)
+    const fu1Run = await cli(['followup', fuReportId, 'Focus only on EMEA margins', '-w'], { env: fuEnv });
+    assert.strictEqual(fu1Run.stdout.trim(), ANSWER);
+    const fu1Row = qget(fuEnv.GEMCATCH_HOME, "SELECT * FROM tasks WHERE prompt = 'Focus only on EMEA margins'");
+    const repRow = qget(fuEnv.GEMCATCH_HOME, 'SELECT * FROM tasks WHERE id = ?', fuReportId);
+    assert.strictEqual(fu1Row.kind, 'followup');
+    assert.strictEqual(fu1Row.parent_id, fuReportId);
+    assert.strictEqual(fu1Row.previous_interaction_id, repRow.interaction_id);
+    assert.strictEqual(fu1Row.model, 'gemini-4-hydrogen');
+    assert.strictEqual(fu1Row.agent, null);
+    assert.strictEqual(fu1Row.tag, 'fu');
+    sent = sentFor('Focus only on EMEA margins').json;
+    assert.deepStrictEqual(sent, {
+      model: 'gemini-4-hydrogen',
+      input: 'Focus only on EMEA margins',
+      background: true,
+      previous_interaction_id: repRow.interaction_id,
+    });
+
+    // Unrelated task in the middle (to verify chain ordering groups followups under parent in export)
+    const midTask = await submit('Unrelated middle question', ['-t', 'fu', '-m', 'gemini-3.8-flash'], { env: fuEnv });
+    await out(['watch', midTask], { env: fuEnv });
+
+    // Follow-up via approved plan id routes to its approved report + explicit -m & --thinking-level
+    const fu2Run = await cli(
+      ['followup', fuPlanId, 'Compare fines by country', '-m', 'gemini-4-carbon', '--thinking-level', 'xhigh', '-w', '--json'],
+      { env: fuEnv }
+    );
+    const fu2Json = JSON.parse(fu2Run.stdout);
+    const fu2Row = qget(fuEnv.GEMCATCH_HOME, 'SELECT * FROM tasks WHERE id = ?', fu2Json.id);
+    assert.strictEqual(fu2Row.parent_id, fuReportId, 'approved plan id routes to its approved report');
+    assert.strictEqual(fu2Row.model, 'gemini-4-carbon');
+    assert.strictEqual(fu2Row.thinking_level, 'xhigh');
+    assert.deepStrictEqual(sentFor('Compare fines by country').json.generation_config, { thinking_level: 'xhigh' });
+
+    // Follow-up on a model task defaults to parent.model (gemini-3.8-flash)
+    const fu3 = JSON.parse(await out(['followup', midTask, 'Follow up on middle task', '--json'], { env: fuEnv }));
+    await out(['watch', fu3.id], { env: fuEnv });
+    assert.strictEqual(sentFor('Follow up on middle task').json.model, 'gemini-3.8-flash');
+
+    // list indentation and aligned KIND column for followup
+    const fuList = await out(['list'], { env: fuEnv });
+    const fuLines = fuList.trim().split('\n');
+    const fuLine = (tid) => fuLines.find((l) => l.startsWith(tid));
+    assert(/\bfollowup\b/.test(fuLine(fu1Row.id)) && /└─ Focus only on EMEA margins/.test(fuLine(fu1Row.id)), fuList);
+    assert(/\bfollowup\b/.test(fuLine(fu3.id)) && /└─ Follow up on middle task/.test(fuLine(fu3.id)), fuList);
+    assert(
+      fuLines.indexOf(fuLine(fuReportId)) < fuLines.indexOf(fuLine(fu1Row.id)) &&
+        fuLines.indexOf(fuLine(fu1Row.id)) < fuLines.indexOf(fuLine(fu2Row.id)),
+      `list orders followups under their parent report:\n${fuList}`
+    );
+
+    // export groups followups directly after their parent in chain order
+    const fuExportMd = await out(['export', '--tag', 'fu'], { env: fuEnv });
+    assert(!fuExportMd.includes('Research plan:'), 'export omits plans by default');
+    const repPos = fuExportMd.indexOf(fuReportId);
+    const fu1Pos = fuExportMd.indexOf(fu1Row.id);
+    const fu2Pos = fuExportMd.indexOf(fu2Row.id);
+    const midPos = fuExportMd.indexOf(midTask);
+    const fu3Pos = fuExportMd.indexOf(fu3.id);
+    assert(repPos >= 0 && repPos < fu1Pos && fu1Pos < fu2Pos && fu2Pos < midPos && midPos < fu3Pos, `export keeps followups grouped under parent:\n${fuExportMd}`);
+    assert(/· followup ·/.test(fuExportMd), 'export labels followup sections');
+    const fuExportJson = JSON.parse(await out(['export', '--tag', 'fu', '--format', 'json'], { env: fuEnv }));
+    assert.deepStrictEqual(
+      fuExportJson.map((r) => [r.id, r.kind]),
+      [
+        [fuReportId, 'report'],
+        [fu1Row.id, 'followup'],
+        [fu2Row.id, 'followup'],
+        [midTask, 'task'],
+        [fu3.id, 'followup'],
+      ]
+    );
+
+    // Multiple approved reports under one plan: rejected clearly
+    await cli(['approve', fuPlanId, '--yes'], { env: fuEnv });
+    const fuMulti = await failOf(['followup', fuPlanId, 'ambiguous plan'], { env: fuEnv });
+    assert(/2 approved reports/.test(fuMulti.stderr), fuMulti.stderr);
+
+    // Expired 404 rows: both locally retired and late server 404
+    const fuExEnv = { GEMCATCH_HOME: path.join(HOME, 'followup-expired') };
+    const fuExLocal = await submit('SLOW will expire', [], { env: fuExEnv });
+    interactions.delete(qget(fuExEnv.GEMCATCH_HOME, 'SELECT interaction_id FROM tasks WHERE id = ?', fuExLocal).interaction_id);
+    await cliTimeout(['daemon', '-i', '0.05', '--exit-when-idle', '--json'], { env: fuExEnv }, 15000);
+    const fuEx1 = await failOf(['followup', fuExLocal, 'after local 404'], { env: fuExEnv });
+    assert(/dropped server-side/.test(fuEx1.stderr) && /55 days on paid/.test(fuEx1.stderr), fuEx1.stderr);
+
+    const fuExLate = await submit('completed then vanishes', [], { env: fuExEnv });
+    await out(['watch', fuExLate], { env: fuExEnv });
+    interactions.delete(qget(fuExEnv.GEMCATCH_HOME, 'SELECT interaction_id FROM tasks WHERE id = ?', fuExLate).interaction_id);
+    const fuEx2 = await failOf(['followup', fuExLate, 'after late 404'], { env: fuExEnv });
+    assert(/gone server-side/.test(fuEx2.stderr) && /55 days on paid/.test(fuEx2.stderr), fuEx2.stderr);
+
+    // Empty instruction rejected
+    const fuEmpty = await failOf(['followup', fu1Row.id, '   '], { env: fuEnv });
+    assert(/provide an instruction/.test(fuEmpty.stderr), fuEmpty.stderr);
+    ok('followup chains onto completed tasks/reports, rejects unapproved plans and 404 rows, and keeps list/export chain order');
   }
 
   // ---- #3: the default SDK transport, exercised against a stubbed @google/genai.
@@ -2372,7 +2717,7 @@ async function submit(prompt, args, extra) {
             assert(body.agent || body.model, 'SDK submit must send one of agent or model');
             const id = `sdk_${++sdkSeq}`;
             const prompt = typeof body.input === 'string' ? body.input : body.input[0].text;
-            sdkState.set(id, { polls: /SLOW/.test(prompt) ? 1 : 0, boom: /BOOM/.test(prompt), agent: body.agent, input: body.input });
+            sdkState.set(id, { polls: /SLOW/.test(prompt) ? 1 : 0, boom: /BOOM/.test(prompt), agent: body.agent, input: body.input, body });
             return { id, status: 'in_progress' };
           },
           get: async (id) => {
@@ -2438,8 +2783,26 @@ async function submit(prompt, args, extra) {
     delete require.cache[geminiPath]; // reload so sdkInteractions() memoizes the stub
     const sdk = require('./gemini');
 
-    const s = await sdk.submit('SLOW via the sdk', { model: 'gemini-3.1-flash' });
+    const s = await sdk.submit('SLOW via the sdk', {
+      model: 'gemini-4-hydrogen',
+      thinkingLevel: 'high',
+      previousInteractionId: 'sdk_prev',
+      attachments: [
+        {
+          type: 'document',
+          uri: 'https://generativelanguage.googleapis.com/v1beta/files/sdk0',
+          mime_type: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+          processing: { type: 'static', page_options: { start_page: 1, end_page: 5 } },
+        },
+      ],
+    });
     assert.strictEqual(s.status, 'in_progress', 'SDK submit returns in_progress');
+    assert.deepStrictEqual(sdkState.get(s.interactionId).body.generation_config, { thinking_level: 'high' });
+    assert.strictEqual(sdkState.get(s.interactionId).body.previous_interaction_id, 'sdk_prev');
+    assert.deepStrictEqual(sdkState.get(s.interactionId).body.input[1].processing, {
+      type: 'static',
+      page_options: { start_page: 1, end_page: 5 },
+    });
     assert(/^sdk_/.test(s.interactionId), `shape() must read id off the SDK response: ${s.interactionId}`);
     let p = await sdk.poll(s.interactionId);
     assert.strictEqual(p.status, 'in_progress', 'first SDK poll is still running');
@@ -2489,7 +2852,12 @@ async function submit(prompt, args, extra) {
     if (saved.rpm === undefined) delete process.env.GEMCATCH_RPM;
     else process.env.GEMCATCH_RPM = saved.rpm;
     delete process.env.GEMCATCH_UPLOAD_POLL_MS;
-    ok('#3 SDK transport: submit -> poll -> completed, an upload, attachments and a friendly() error, via a stubbed @google/genai');
+    // Verify GEMCATCH_BASE_URL routes through REST even without GEMCATCH_FORCE_REST=1.
+    const baseOnly = await cli(['research', 'base url without force rest', '--json'], {
+      env: { GEMCATCH_HOME: path.join(HOME, 'base-only'), GEMCATCH_FORCE_REST: '' },
+    });
+    assert(idOf(baseOnly.stdout) || JSON.parse(baseOnly.stdout).id, 'GEMCATCH_BASE_URL works without GEMCATCH_FORCE_REST');
+    ok('#3 SDK transport: submit -> poll -> completed, an upload, attachments, GEMCATCH_BASE_URL routing and a friendly() error');
   }
 
   server.close();

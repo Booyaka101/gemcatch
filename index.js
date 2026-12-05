@@ -292,22 +292,36 @@ function resolveAgentOpts(opts, cmd) {
 
 // --- sources --------------------------------------------------------------
 
-// --mcp, --file-search, --no-web, --attach and --visualize, on research and
-// batch alike. Each command gets its own MCP parsers: the modifier flags attach
-// to the --mcp before them, which only works if they share one list.
+// --attach, --pages, --sheet and --cells (models and agents), plus --mcp*,
+// --file-search, --no-web and --visualize (agent-only). Each command gets its
+// own MCP and attachment parsers so positional modifiers share one list.
 function addSourceOptions(cmd) {
   const mcp = sources.mcpOptionParsers();
+  const att = sources.attachOptionParsers();
   const collect = (v, list) => (list || []).concat(v);
   return cmd
-    .optionsGroup('Your own data (needs --agent):')
+    .optionsGroup('Attachments (models and agents):')
+    .option('--attach <path|url>', 'attach a PDF, Office doc, OpenDocument, CSV or image (repeatable)', att.attach)
+    .option('--pages <start-end>', 'page range for PDF/Word/presentation attachments (e.g. 1-10)', att.pages)
+    .option('--sheet <index>', '1-indexed worksheet for spreadsheet attachments (.xlsx, .xls, .ods)', att.sheet)
+    .option('--cells <range>', 'A1 cell range for spreadsheet attachments (e.g. A1:Z99)', att.cells)
+    .optionsGroup('Agent sources & charts (needs --agent):')
     .option('--mcp <url>', 'let the agent call this remote MCP server (repeatable)', mcp.mcp)
     .option('--mcp-name <name>', 'name for the --mcp before it (default: its host)', mcp.name)
     .option('--mcp-header <header>', "'Name: value' header for the --mcp before it; ${VAR} reads the environment", mcp.header)
     .option('--mcp-allow <tools>', 'comma-separated tools the --mcp before it may call', mcp.allow)
     .option('--file-search <store>', 'let the agent search this File Search store (repeatable)', collect)
     .option('--no-web', 'drop Google Search and URL Context; needs --mcp, --file-search or --attach')
-    .option('--attach <path|url>', 'attach a PDF, CSV or image to the first turn (repeatable)', collect)
     .option('--visualize', 'let the agent draw charts; they are saved as image files');
+}
+
+function addThinkingOption(cmd) {
+  return cmd.addOption(
+    new Option(
+      '--thinking-level <level>',
+      'reasoning depth for model runs (low, medium, high, xhigh; minimal on most 3.x models)'
+    ).choices(gemini.THINKING_LEVELS)
+  );
 }
 
 // Reads the inline attachments and uploads the rest. Runs after the spend is
@@ -415,9 +429,36 @@ function printResult(task, r, json) {
   });
 }
 
-// Both continuation commands need the same thing: a plan row that completed and
-// whose interaction the server can still resolve. Anything else exits here,
-// before a row is written or a request is sent.
+function ensureContinuable(task, noun, verb, freshHint) {
+  if (task.status === 'incomplete' && task.error === EXPIRED_ERROR) {
+    die(
+      new Error(
+        `${noun} ${task.id}'s interaction was dropped server-side, so it can no longer be continued.\n` +
+          `  ${RETENTION_NOTE}\n` +
+          `  ${freshHint}`
+      )
+    );
+  }
+  // A task that finished any way other than `completed` is never coming back, so
+  // "wait for it" would be wrong advice. Only a task still in flight gets
+  // pointed at `watch`.
+  if (isDone(task.status) && !isSuccess(task.status)) {
+    die(new Error(`${noun} ${task.id} ended ${task.status}, so there is nothing to ${verb}.\n  ${freshHint}`));
+  }
+  if (!isSuccess(task.status)) {
+    die(
+      new Error(
+        `${noun} ${task.id} has not completed yet (status: ${task.status}), so there is nothing to ${verb}.\n` +
+          `  Wait for it: gemcatch watch ${task.id}`
+      )
+    );
+  }
+  if (!task.interaction_id) die(new Error(`${noun} ${task.id} was never submitted.`));
+  return task;
+}
+
+// Both plan continuation commands need a plan row that completed and whose
+// interaction the server can still resolve.
 function needPlan(id, verb) {
   const task = needTask(id);
   if (task.kind !== 'plan') {
@@ -428,51 +469,91 @@ function needPlan(id, verb) {
       )
     );
   }
-  if (task.status === 'incomplete' && task.error === EXPIRED_ERROR) {
-    die(
-      new Error(
-        `Plan ${task.id}'s interaction was dropped server-side, so it can no longer be continued.\n` +
-          `  ${RETENTION_NOTE}\n` +
-          `  Submit a fresh plan: gemcatch research "<prompt>" --agent ${task.agent || '<agent>'} --plan`
-      )
-    );
-  }
-  // A plan that finished any way other than `completed` is never coming back, so
-  // "wait for it" would be wrong advice. Only a plan still in flight gets
-  // pointed at `watch`.
-  if (isDone(task.status) && !isSuccess(task.status)) {
-    die(
-      new Error(
-        `Plan ${task.id} ended ${task.status}, so there is nothing to ${verb}.\n` +
-          `  Submit a fresh plan: gemcatch research "<prompt>" --agent ${task.agent || '<agent>'} --plan`
-      )
-    );
-  }
-  if (!isSuccess(task.status)) {
-    die(
-      new Error(
-        `Plan ${task.id} has not completed yet (status: ${task.status}), so there is nothing to ${verb}.\n` +
-          `  Wait for it: gemcatch watch ${task.id}`
-      )
-    );
-  }
-  if (!task.interaction_id) die(new Error(`Plan ${task.id} was never submitted.`));
-  return task;
+  return ensureContinuable(
+    task,
+    'Plan',
+    verb,
+    `Submit a fresh plan: gemcatch research "<prompt>" --agent ${task.agent || '<agent>'} --plan`
+  );
 }
 
-// A plan can complete locally and still expire server-side before you approve
+function findApprovedReports(planId) {
+  const reports = [];
+  const seen = new Set([planId]);
+  const queue = [planId];
+  while (queue.length) {
+    const cur = queue.shift();
+    for (const child of store.childTasks(cur)) {
+      if (seen.has(child.id)) continue;
+      seen.add(child.id);
+      if (child.kind === 'report') reports.push(child);
+      else if (child.kind === 'plan') queue.push(child.id);
+    }
+  }
+  return reports;
+}
+
+// Accepts any completed task, report, or followup; rejects unapproved plans
+// (and steers an approved plan to its report when unique).
+function needFollowupTarget(id) {
+  let task = needTask(id);
+  if (task.kind === 'plan') {
+    const reports = findApprovedReports(task.id);
+    if (!reports.length) {
+      die(
+        new Error(
+          `Plan ${task.id} has not been approved yet, so there is nothing to follow up.\n` +
+            `  Approve it first: gemcatch approve ${task.id}   ·   Or revise it: gemcatch refine ${task.id} "..."`
+        )
+      );
+    }
+    if (reports.length > 1) {
+      die(
+        new Error(
+          `Plan ${task.id} has ${reports.length} approved reports (${reports.map((r) => r.id).join(', ')}); pass the report ID to followup.`
+        )
+      );
+    }
+    task = reports[0];
+  }
+  const noun = task.kind === 'report' ? 'Report' : 'Task';
+  const freshHint = task.agent
+    ? `Submit a fresh run: gemcatch research "<prompt>" --agent ${task.agent}`
+    : 'Start a fresh task: gemcatch research "<prompt>"';
+  return ensureContinuable(task, noun, 'follow up', freshHint);
+}
+
+// A task can complete locally and still expire server-side before you continue
 // it, in which case the continuation 404s on an id the user never typed. Name
 // the retention window instead of passing that through raw.
-function expiredHint(err, plan) {
+function expiredHint(err, target) {
   if (!err || err.httpStatus !== 404) return err;
+  const isPlan = target.kind === 'plan';
+  const what = isPlan ? "the plan's" : "the task's";
+  const retry = isPlan
+    ? `Submit a fresh plan: gemcatch research "<prompt>" --agent ${target.agent || '<agent>'} --plan`
+    : 'Start a fresh task: gemcatch research "<prompt>"';
   const e = new Error(
-    `the plan's interaction (${plan.interaction_id}) is gone server-side, so it cannot be continued.\n` +
+    `${what} interaction (${target.interaction_id}) is gone server-side, so it cannot be continued.\n` +
       `  ${RETENTION_NOTE}\n` +
-      `  Submit a fresh plan: gemcatch research "<prompt>" --agent ${plan.agent || '<agent>'} --plan`
+      `  ${retry}`
   );
   e.code = 'API_ERROR';
   e.httpStatus = 404;
   return e;
+}
+
+function warnExpiredUploads(task) {
+  // Warned, not refused: whether the server still needs the files once the
+  // conversation has read them is not documented.
+  const expired = (parseList(chainRoot(task).attachments_json) || []).filter(
+    (a) => a.expires_at && a.expires_at < Date.now()
+  );
+  if (expired.length) {
+    console.error(
+      `Note: ${expired.map((a) => a.source).join(', ')} expired from the Files API, so this turn will probably fail.`
+    );
+  }
 }
 
 // The first turn of a plan chain. A report row is displayed under the question
@@ -516,16 +597,7 @@ async function continuePlan(plan, opts, turn) {
       );
       return;
     }
-    // Warned, not refused: whether the server still needs the files once the
-    // conversation has read them is not documented.
-    const expired = (parseList(chainRoot(plan).attachments_json) || []).filter(
-      (a) => a.expires_at && a.expires_at < Date.now()
-    );
-    if (expired.length) {
-      console.error(
-        `Note: ${expired.map((a) => a.source).join(', ')} expired from the Files API, so this turn will probably fail.`
-      );
-    }
+    warnExpiredUploads(plan);
     await confirmSpend(plan.agent, 1, opts, turn.planning, src);
     id = store.createTask({
       prompt: turn.prompt,
@@ -681,12 +753,14 @@ const research = program
   .option('--yes', 'confirm the agent cost without asking (required when stdin is not a TTY)')
   .option('--dry-run', 'show what would be submitted (and what it would cost); submit nothing')
   .option('--json', 'machine-readable output');
+addThinkingOption(research);
 addSourceOptions(research)
   .description('submit a background task and exit immediately')
   .action(async (promptArg, opts, cmd) => {
     let id;
     try {
       const agent = resolveAgentOpts(opts, cmd);
+      gemini.validateThinkingLevel(opts.thinkingLevel, agent ? null : opts.model, agent);
       const src = await sources.resolve(opts, agent);
       for (const w of src.warnings) console.error(`Note: ${w}`);
       const prompt = await resolvePrompt(promptArg, opts);
@@ -700,13 +774,18 @@ addSourceOptions(research)
             dry_run: true,
             agent: agent || null,
             model: agent ? null : opts.model,
+            ...(opts.thinkingLevel ? { thinking_level: opts.thinkingLevel } : {}),
             plan: !!opts.plan,
             prompt,
             ...sources.preview(src),
           },
           () => {
             if (agent) console.log(dryRunSpend(agent, 1, opts.plan, src));
-            else console.log(`Would submit to ${opts.model}: ${snippet(prompt)}. Nothing submitted (--dry-run).`);
+            else {
+              for (const line of sources.describe(src)) console.log(line);
+              const think = opts.thinkingLevel ? ` (thinking: ${opts.thinkingLevel})` : '';
+              console.log(`Would submit to ${opts.model}${think}: ${snippet(prompt)}. Nothing submitted (--dry-run).`);
+            }
           }
         );
         return;
@@ -721,6 +800,7 @@ addSourceOptions(research)
         tag: opts.tag,
         kind: opts.plan ? 'plan' : 'task',
         collaborativePlanning: planning,
+        thinkingLevel: opts.thinkingLevel,
         ...sourceColumns(src, attached.record),
       });
       const r = await gemini.submit(prompt, {
@@ -728,6 +808,7 @@ addSourceOptions(research)
         agent,
         systemInstruction: opts.system,
         collaborativePlanning: planning,
+        thinkingLevel: opts.thinkingLevel,
         ...sourceArgs(src, attached.items),
       });
       store.setInteraction(id, r.interactionId, r.status);
@@ -834,11 +915,13 @@ const batch = program
   .option('--yes', 'confirm the agent cost without asking (required when stdin is not a TTY)')
   .option('--dry-run', 'parse and list what would be submitted; submit nothing')
   .option('--json', 'machine-readable output');
+addThinkingOption(batch);
 addSourceOptions(batch)
   .description('submit many background tasks from a file, tagged as one batch')
   .action(async (file, opts, cmd) => {
     try {
       const agent = resolveAgentOpts(opts, cmd);
+      gemini.validateThinkingLevel(opts.thinkingLevel, agent ? null : opts.model, agent);
       const src = await sources.resolve(opts, agent);
       for (const w of src.warnings) console.error(`Note: ${w}`);
       const text = file === '-' ? await readStdin() : fs.readFileSync(file, 'utf8');
@@ -857,13 +940,24 @@ addSourceOptions(batch)
       const planning = opts.plan ? true : undefined;
 
       if (opts.dryRun) {
-        const payload = { tag, dry_run: true, agent: agent || null, plan: !!opts.plan, prompts, ...sources.preview(src) };
+        const payload = {
+          tag,
+          dry_run: true,
+          agent: agent || null,
+          ...(agent ? {} : { model: opts.model }),
+          ...(opts.thinkingLevel ? { thinking_level: opts.thinkingLevel } : {}),
+          plan: !!opts.plan,
+          prompts,
+          ...sources.preview(src),
+        };
         emit(opts.json, payload, () => {
           if (agent) {
             // The whole point of the guard: N × the per-task band, up front.
             console.log(dryRunSpend(agent, prompts.length, opts.plan, src));
           } else {
-            console.log(`Batch ${tag}: ${prompts.length} prompt(s) would be submitted:`);
+            for (const line of sources.describe(src)) console.log(line);
+            const think = opts.thinkingLevel ? ` (thinking: ${opts.thinkingLevel})` : '';
+            console.log(`Batch ${tag}${think}: ${prompts.length} prompt(s) would be submitted:`);
             for (const p of prompts) console.log(`  ${snippet(p)}`);
           }
         });
@@ -887,6 +981,7 @@ addSourceOptions(batch)
           tag,
           kind: opts.plan ? 'plan' : 'task',
           collaborativePlanning: planning,
+          thinkingLevel: opts.thinkingLevel,
           ...sourceColumns(src, attached.record),
         });
         try {
@@ -895,6 +990,7 @@ addSourceOptions(batch)
             agent,
             systemInstruction: opts.system,
             collaborativePlanning: planning,
+            thinkingLevel: opts.thinkingLevel,
             ...sourceArgs(src, attached.items),
           });
           store.setInteraction(id, r.interactionId, r.status);
@@ -1038,6 +1134,85 @@ program
     });
   });
 
+// --- followup -------------------------------------------------------------
+
+// Follow-up questions on completed Deep Research reports or model tasks run
+// with a model (not an agent) and chain via previous_interaction_id.
+addThinkingOption(
+  program
+    .command('followup')
+    .argument('<id>', 'completed task or report id')
+    .argument('<instruction>', 'follow-up question or instruction')
+    .option('-m, --model <id>', `model to use (default: parent model or ${gemini.DEFAULT_MODEL})`)
+    .option('-w, --watch', 'wait for the result instead of exiting')
+    .option('--dry-run', 'show what would be submitted; submit nothing')
+    .option('--json', 'machine-readable output')
+)
+  .description('ask a follow-up question on a completed task or report using a model')
+  .action(async (idArg, instruction, opts) => {
+    let id;
+    let parent;
+    try {
+      const text = (instruction || '').trim();
+      if (!text) {
+        throw new Error('provide an instruction, e.g. gemcatch followup 8f3a1c04 "focus only on EMEA margins"');
+      }
+      parent = needFollowupTarget(idArg);
+      const model = opts.model || parent.model || gemini.DEFAULT_MODEL;
+      gemini.validateThinkingLevel(opts.thinkingLevel, model, null);
+      if (opts.dryRun) {
+        emit(
+          opts.json,
+          {
+            dry_run: true,
+            model,
+            ...(opts.thinkingLevel ? { thinking_level: opts.thinkingLevel } : {}),
+            kind: 'followup',
+            parent_id: parent.id,
+            previous_interaction_id: parent.interaction_id,
+            input: text,
+          },
+          () => {
+            const think = opts.thinkingLevel ? ` (thinking: ${opts.thinkingLevel})` : '';
+            console.log(
+              `Would submit follow-up on ${parent.id} to ${model}${think}: ${snippet(text)}. Nothing submitted (--dry-run).`
+            );
+          }
+        );
+        return;
+      }
+      warnExpiredUploads(parent);
+      id = store.createTask({
+        prompt: text,
+        model,
+        tag: parent.tag,
+        kind: 'followup',
+        parentId: parent.id,
+        previousInteractionId: parent.interaction_id,
+        thinkingLevel: opts.thinkingLevel,
+      });
+      const r = await gemini.submit(text, {
+        model,
+        previousInteractionId: parent.interaction_id,
+        thinkingLevel: opts.thinkingLevel,
+      });
+      store.setInteraction(id, r.interactionId, r.status);
+      if (opts.watch) {
+        if (!opts.json) console.error(edim(`Task ${id} submitted (follows up ${parent.id}).`));
+        await watchTask(store.getTask(id), DEFAULT_POLL_MS, opts.json);
+        return;
+      }
+      emit(
+        opts.json,
+        { id, interaction_id: r.interactionId, status: r.status, kind: 'followup', parent_id: parent.id },
+        () => console.log(`Task ${id} submitted (follows up ${parent.id}). Run: gemcatch get ${id} when ready.`)
+      );
+    } catch (err) {
+      markSubmitFailure(id, err);
+      die(parent ? expiredHint(err, parent) : err);
+    }
+  });
+
 // --- list -----------------------------------------------------------------
 
 // A plan chain is one piece of work, so it is listed as one: the root in its
@@ -1112,18 +1287,20 @@ program
     // suffix is version noise in a table (the full id is in --json and in stats).
     const showAgent = tasks.some((t) => t.agent);
     const showKind = tasks.some((t) => t.kind && t.kind !== 'task');
+    const kindWidth = showKind ? Math.max(7, ...tasks.map((t) => (t.kind || 'task').length)) : 0;
+    const kindHead = showKind ? `${'KIND'.padEnd(kindWidth)} ` : '';
     const shortAgent = (a) => (a ? a.replace(/-preview-\d{2}-\d{4}$/, '') : '-');
     const used = new Map(tasks.map((t) => [t.id, sourcesUsed(t)]));
     const srcWidth = Math.max(...[...used.values()].map((u) => u.length));
     const srcHead = srcWidth ? `${'SOURCES'.padEnd(Math.max(7, srcWidth))} ` : '';
     console.log(
-      dim(`ID        AGE   STATUS           ${showKind ? 'KIND    ' : ''}${showAgent ? 'AGENT              ' : ''}${srcHead}PROMPT`)
+      dim(`ID        AGE   STATUS           ${kindHead}${showAgent ? 'AGENT              ' : ''}${srcHead}PROMPT`)
     );
     for (const { task: t, depth } of chainOrder(tasks)) {
       const status = t.status || PENDING;
       // Pad before colouring: ANSI codes would break the column width.
       const pad = ' '.repeat(Math.max(0, 16 - status.length));
-      const kindCol = showKind ? `${(t.kind || 'task').padEnd(7)} ` : '';
+      const kindCol = showKind ? `${(t.kind || 'task').padEnd(kindWidth)} ` : '';
       const agentCol = showAgent ? `${shortAgent(t.agent).padEnd(18)} ` : '';
       const srcCol = srcWidth ? `${(used.get(t.id) || '-').padEnd(Math.max(7, srcWidth))} ` : '';
       // Indent the prompt, not the id: the fixed-width columns stay aligned and
@@ -1159,8 +1336,8 @@ program
     // A chain's plan turns are working notes on the way to its report, so an
     // export of a tag follows the chain to the report and leaves them out
     // unless they were asked for.
-    const rows = tasks.filter((t) => t.result != null && (opts.includePlans || t.kind !== 'plan'));
-    if (!rows.length) {
+    const filtered = tasks.filter((t) => t.result != null && (opts.includePlans || t.kind !== 'plan'));
+    if (!filtered.length) {
       // Nothing to write isn't an error, but say why so an empty -o file (or an
       // empty pipe) isn't a mystery. The note goes to stderr, never the output.
       console.error(`No ${opts.status} results to export${opts.tag ? ` for tag '${opts.tag}'` : ''}.`);
@@ -1171,6 +1348,7 @@ program
       }
       return;
     }
+    const rows = chainOrder(filtered).map((e) => e.task);
 
     // Images go next to the export file so its links still resolve when the
     // file is moved with them; on stdout they point into the data dir.
@@ -1196,6 +1374,7 @@ program
             tag: t.tag,
             status: t.status,
             kind: t.kind || 'task',
+            ...(t.parent_id ? { parent_id: t.parent_id } : {}),
             prompt: t.prompt,
             result: t.result,
             created_at: t.created_at,
@@ -1572,7 +1751,8 @@ program
           for (const a of agents) console.log(`  ${a.agent.padEnd(34)} ${a.n}`);
         }
         if (kinds.length) {
-          console.log(`Plan chains: ${kinds.map((k) => `${k.n} ${k.kind}`).join(', ')}`);
+          const label = kinds.some((k) => k.kind === 'plan' || k.kind === 'report') ? 'Plan chains' : 'Chains';
+          console.log(`${label}: ${kinds.map((k) => `${k.n} ${k.kind}`).join(', ')}`);
         }
         if (spend && !spend.tasks) {
           console.log(
