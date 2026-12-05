@@ -319,7 +319,7 @@ function addThinkingOption(cmd) {
   return cmd.addOption(
     new Option(
       '--thinking-level <level>',
-      'reasoning depth for model runs (low, medium, high, xhigh; minimal on 3.x models)'
+      'reasoning depth for model runs (low, medium, high, xhigh; minimal on most 3.x models)'
     ).choices(gemini.THINKING_LEVELS)
   );
 }

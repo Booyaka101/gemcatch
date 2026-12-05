@@ -102,7 +102,7 @@ Useful flags:
 | --- | --- | --- |
 | `--json` | most commands | Machine-readable output. |
 | `-m, --model <id>` | `research`, `batch`, `followup` | Override the model. |
-| `--thinking-level <level>` | `research`, `batch`, `followup` | Reasoning depth: `low`, `medium`, `high`, `xhigh`, or `minimal` on 3.x models. |
+| `--thinking-level <level>` | `research`, `batch`, `followup` | Reasoning depth: `low`, `medium`, `high`, `xhigh`. `minimal` works on Gemini 3.x models except 3.8 Flash. |
 | `-a, --agent <id>` | `research`, `batch` | Submit to a [research agent](#research-agents) instead of a model. Mutually exclusive with `--model`. |
 | `--plan` | `research`, `batch` | Ask the agent for a [research plan](#see-the-plan-before-you-pay-for-the-run) first, to refine and approve. Needs `--agent`. |
 | `--attach <path\|url>` | `research`, `batch` | Attach a PDF, Office doc, OpenDocument, CSV or image ([your own data](#research-over-your-own-data)). Repeatable. |
@@ -301,7 +301,7 @@ $ gemcatch followup ab12cd34 "Focus only on EMEA margins"
 Task 3f9c210e submitted (follows up ab12cd34). Run: gemcatch get 3f9c210e when ready.
 ```
 
-You can override the model or reasoning depth (`gemcatch followup ab12cd34 "..." -m gemini-4-carbon --thinking-level xhigh -w`), inherit the parent's tag for `list --tag` and `export --tag`, and chain follow-ups across turns. Unapproved plans are rejected before anything is sent, and expired interactions report the 1-day/55-day retention window clearly instead of passing through a bare 404.
+You can override the model or reasoning depth (`gemcatch followup ab12cd34 "..." -m gemini-4-carbon --thinking-level xhigh -w`), and follow-ups inherit the parent's tag, so `list --tag` and `export --tag` keep them with the report. A follow-up is an ordinary model call, billed per token, so there is no spend prompt and `stats` doesn't price it at the agent's band. A plan nobody approved has no report to ask about and is refused, and an interaction the free tier has already dropped gets the 1-day/55-day retention note instead of a bare 404.
 
 ## Research over your own data
 
