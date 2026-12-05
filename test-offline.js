@@ -354,7 +354,7 @@ const server = http.createServer((req, res) => {
       });
     }
     if (it.fails) return send(200, { id: idPart, status: 'failed', usage: { total_tokens: 3 } });
-    if (it.agent) {
+    if (it.agent && !it.reqCont) {
       // A max_total_tokens budget pause: the run stops part-way and the
       // interaction returns status incomplete -- terminal, with no report.
       if (it.budgetPause) {
@@ -424,6 +424,7 @@ From ${cited}.`;
       const partText = it.reqContEmpty ? '' : `hop${(it.contHopIndex || 0) + 1}-`;
       return send(200, {
         id: idPart,
+        ...(it.agent ? { agent: it.agent } : {}),
         status: 'requires_continuation',
         continuation_token: it.continuationToken,
         ...(it.previousInteractionId ? { previous_interaction_id: it.previousInteractionId } : {}),
@@ -677,6 +678,27 @@ async function submit(prompt, args, extra) {
   ];
   assert.strictEqual(gemini.textFromSteps(multiHopSteps), 'hop1-hop2-hop3');
   assert.strictEqual(gemini.textOf({ steps: multiHopSteps }), 'hop1-hop2-hop3');
+  assert.strictEqual(
+    gemini.textOf({
+      output_text: 'hop3',
+      steps: [
+        { type: 'model_output', content: [{ type: 'text', text: 'hop1-' }] },
+        { type: 'user_input', content: [{ type: 'text', text: 'internal boundary' }] },
+        { type: 'model_output', content: [{ type: 'text', text: 'hop2-' }] },
+        { type: 'model_output', content: [{ type: 'text', text: 'hop3' }] },
+      ],
+    }),
+    'hop1-hop2-hop3',
+    'multi-hop model_output steps override a truncated SDK output_text'
+  );
+  assert.strictEqual(
+    gemini.textOf({
+      output_text: 'preferred',
+      steps: [{ type: 'model_output', content: [{ type: 'text', text: 'single step' }] }],
+    }),
+    'preferred',
+    'single-step response still prefers SDK output_text'
+  );
   assert.strictEqual(gemini.textOf({ steps: multiHopSteps }, { isAgent: true }), 'hop3');
   assert.strictEqual(gemini.validateMaxOutputTokens(262144), 262144);
   assert.strictEqual(gemini.validateMaxOutputTokens('1048576'), 1048576);
@@ -3011,6 +3033,29 @@ async function submit(prompt, args, extra) {
     assert.strictEqual(JSON.parse(rc2Sync2.stdout).refreshed[0].status, 'requires_continuation');
     const rc2ContW = await cli(['continue', rc2Id, '-w'], { env: rcEnv });
     assert.strictEqual(rc2ContW.stdout.trim(), 'hop1-hop2-hop3', 'continue -w auto-continues across remaining hops');
+    assert.strictEqual(
+      (rc2ContW.stderr.match(/Note: --max-output-tokens/g) || []).length,
+      1,
+      'continue -w warns about --max-output-tokens once, not on every auto-hop'
+    );
+
+    const watchContId = idOf(await out(['research', 'REQCONT2 watch continue', '--max-output-tokens', '262144'], { env: rcEnv }));
+    const watchCont = await cli(['watch', watchContId, '-i', '0.02', '--continue'], { env: rcEnv });
+    assert.strictEqual(watchCont.code, 0, watchCont.stderr);
+    assert.strictEqual(watchCont.stdout.trim(), 'hop1-hop2-hop3', 'watch --continue auto-continues through completion');
+
+    const cappedId = idOf(await out(['research', 'REQCONT2 hop cap', '--max-output-tokens', '262144'], { env: rcEnv }));
+    const cappedWatch = await failOf(['watch', cappedId, '-i', '0.02', '--continue'], {
+      env: { ...rcEnv, GEMCATCH_MAX_HOPS: '1' },
+    });
+    assert(/after 1 auto-hop\(s\)/.test(cappedWatch.stderr), cappedWatch.stderr);
+    assert(new RegExp(`gemcatch continue ${qget(rcEnv.GEMCATCH_HOME, 'SELECT id FROM tasks WHERE parent_id = ?', cappedId).id}`).test(cappedWatch.stderr));
+
+    const agentPauseId = idOf(await out(['research', 'REQCONT agent pause', '-a', 'deep-research', '--yes'], { env: rcEnv }));
+    await out(['get', agentPauseId], { env: rcEnv });
+    await out(['get', agentPauseId], { env: rcEnv });
+    const agentContModelErr = await failOf(['continue', agentPauseId, '-m', 'gemini-4-carbon', '--yes'], { env: rcEnv });
+    assert(/--model cannot be used when continuing an --agent task/.test(agentContModelErr.stderr), agentContModelErr.stderr);
 
     const rcEmptyId = idOf(await out(['research', 'REQCONT_SILENT thinking only'], { env: rcEnv }));
     await cli(['get', rcEmptyId], { env: rcEnv });

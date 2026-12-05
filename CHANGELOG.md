@@ -23,6 +23,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   system instruction, and generation config. With `-w`, additional hops
   auto-continue until completion; finished continuation rows store the joined
   output across hops and stay grouped under their parent in `list` and `export`.
+  You can also pass `--continue` to `gemcatch watch <id>` to opt an in-flight
+  or paused task into auto-continuing additional hops.
 - **Full Interactions API lifecycle support for `queued` and
   `requires_continuation`.** `queued` stays in the active polling set across
   `status`, `watch`, `sync`, and `daemon` (colored cyan). `requires_continuation`
@@ -34,9 +36,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- **Multi-hop Long Decode extraction over REST.** On model runs, `textFromSteps()`
-  and `textOf()` now join text across all `model_output` steps in order instead
-  of dropping earlier 64K hops, while preserving final-step-only report
+- **Multi-hop Long Decode extraction across REST and SDK.** On model runs,
+  `textFromSteps()` and `textOf()` now join all `model_output` steps in order
+  instead of dropping earlier 64K hops (even if SDK `output_text` stopped at
+  an intermediate step boundary), while preserving final-step-only report
   extraction for Deep Research agents (via `opts.isAgent` and `interaction.agent`)
   even if the SDK synthesizes `output_text` across interim drafts.
 

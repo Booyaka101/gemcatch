@@ -115,11 +115,12 @@ Useful flags:
 | `--file-search <store>` | `research`, `batch` | Let the agent search a File Search store. Repeatable. Needs `--agent`. |
 | `--no-web` | `research`, `batch` | Drop Google Search and URL Context, so the agent reads only what you gave it. Needs `--agent`. |
 | `--visualize` | `research`, `batch` | Let the agent draw charts; they're saved as image files. Needs `--agent`. |
-| `--yes` | `research`, `batch`, `refine`, `approve`, `continue` | Confirm the agent cost without asking. Required for `--agent` when stdin is not a TTY. |
+| `--yes` | `research`, `batch`, `refine`, `approve`, `continue`, `watch` | Confirm the agent cost without asking. Required for `--agent` when stdin is not a TTY. |
 | `-s, --system <text>` | `research`, `batch` | Set a system instruction. |
 | `-f, --file <path>` | `research` | Read the prompt from a file. |
 | `-t, --tag <tag>` | `research`, `batch`, `list` | Label tasks and filter them. |
 | `-w, --watch` | `research`, `batch`, `followup`, `continue` | Submit and wait, in one command. (`continue -w` auto-continues further hops.) |
+| `--continue` | `watch` | Auto-continue paused `requires_continuation` hops until finished. |
 | `--separator <str>` | `batch` | Split the file on this delimiter line for multi-line prompts. |
 | `-i, --interval <s>` | `watch`, `daemon` | Poll rate in seconds; must be > 0. Default 10s for `watch`, 300s for `daemon`. |
 | `--exit-when-idle` | `daemon` | Stop once nothing is left in flight. |
@@ -327,7 +328,7 @@ Task c10f8a21 submitted (continues 9a4b12f0).
 ...
 ```
 
-`continue` passes `previous_interaction_id` and `continuation_token` with the parent's model, system instruction, and generation settings, and prepends the earlier hops' partial output when the continuation finishes. `--max-output-tokens` applies to model runs only and is refused with `--agent`.
+`continue` passes `previous_interaction_id` and `continuation_token` with the parent's model, system instruction, and generation settings, and prepends the earlier hops' partial output when the continuation finishes. `--max-output-tokens` applies to model runs only and is refused with `--agent`. You can also opt a running or paused task into automatic hop continuation with `gemcatch watch <id> --continue`.
 
 ## Research over your own data
 

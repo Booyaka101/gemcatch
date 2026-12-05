@@ -330,10 +330,10 @@ function addModelConfigOptions(cmd) {
     );
 }
 
-function resolveModelConfig(opts, model, agent) {
+function resolveModelConfig(opts, model, agent, cfgOpts) {
   gemini.validateThinkingLevel(opts.thinkingLevel, model, agent);
   const maxOutputTokens = gemini.validateMaxOutputTokens(opts.maxOutputTokens, agent);
-  if (maxOutputTokens !== undefined && maxOutputTokens > gemini.LONG_DECODE_THRESHOLD) {
+  if (!(cfgOpts && cfgOpts.quiet) && maxOutputTokens !== undefined && maxOutputTokens > gemini.LONG_DECODE_THRESHOLD) {
     console.error(
       `Note: --max-output-tokens ${maxOutputTokens} exceeds ${gemini.LONG_DECODE_THRESHOLD} and triggers multi-hop Long Decode ` +
         '(each hop re-prefills prior tokens, discounted 95% by implicit caching).'
@@ -1368,6 +1368,11 @@ addModelConfigOptions(
 async function submitContinuation(target, opts) {
   let id;
   try {
+    if (target.agent && opts.model) {
+      throw new Error(
+        `--model cannot be used when continuing an --agent task (${target.id} uses agent ${target.agent}).`
+      );
+    }
     const model = opts.model || target.model || gemini.DEFAULT_MODEL;
     const thinkingLevel = opts.thinkingLevel !== undefined ? opts.thinkingLevel : target.thinking_level || undefined;
     const maxOutputTokens =
@@ -1376,7 +1381,9 @@ async function submitContinuation(target, opts) {
         : target.max_output_tokens != null
           ? target.max_output_tokens
           : undefined;
-    const cfg = resolveModelConfig({ thinkingLevel, maxOutputTokens }, target.agent ? null : model, target.agent);
+    const cfg = resolveModelConfig({ thinkingLevel, maxOutputTokens }, target.agent ? null : model, target.agent, {
+      quiet: !!opts.quiet,
+    });
     const src = target.agent ? storedSources(target) : { tools: undefined, files: [], visualization: undefined };
     if (opts.dryRun) {
       emit(
@@ -1892,24 +1899,25 @@ async function watchTask(task, intervalMs, json, opts) {
     if (isSuccess(r.status)) return printResult(cur, r, json);
     if (isResumable(r.status)) {
       if (opts && opts.autoContinue && r.continuationToken) {
-        hops += 1;
         if (hops >= MAX_CONTINUATION_HOPS) {
-          const msg = `Stopped auto-continuing ${cur.id} after ${hops} hops. Resume with: gemcatch continue ${cur.id}`;
+          const msg = `Stopped auto-continuing ${cur.id} after ${hops} auto-hop(s). Resume with: gemcatch continue ${cur.id}`;
           emit(json, { ...resumablePayload(cur, r), error: msg }, () => console.error(msg));
           process.exitCode = 1;
           return;
         }
+        hops += 1;
         cur = store.getTask(cur.id);
         const next = await submitContinuation(cur, {
           model: opts.model,
           thinkingLevel: opts.thinkingLevel,
           maxOutputTokens: opts.maxOutputTokens,
           yes: opts.yes,
+          quiet: true,
         });
         cur = store.getTask(next.id);
         last = null;
         if (!json) console.error(edim(`[${hhmmss()}] ${cur.parent_id} -> ${cur.id}: continuing...`));
-        await new Promise((r2) => setTimeout(r2, intervalMs));
+        if (!isDone(next.r.status)) await new Promise((r2) => setTimeout(r2, intervalMs));
         continue;
       }
       return printResumable(cur, r, json);
@@ -1930,6 +1938,8 @@ program
   .command('watch')
   .argument('<id>', 'task id')
   .option('-i, --interval <seconds>', 'poll interval', (v) => parseFloat(v))
+  .option('--continue', 'auto-continue paused requires_continuation hops until finished')
+  .option('--yes', 'confirm agent cost without asking if continuing an agent run')
   .option('--json', 'machine-readable output')
   .description('poll until the task finishes, then print the result')
   .action(async (id, opts) => {
@@ -1938,11 +1948,16 @@ program
       // Serve a completed result from cache -- present, not merely truthy, so an
       // empty-text completion is served instead of re-polled (and lost at 24h).
       if (isSuccess(task.status) && task.result != null) return printResult(task, cachedResult(task), opts.json);
-      if (isResumable(task.status) && task.result != null) return printResumable(task, cachedResult(task), opts.json);
+      if (isResumable(task.status) && task.result != null && !opts.continue) {
+        return printResumable(task, cachedResult(task), opts.json);
+      }
       if (opts.interval != null && (!Number.isFinite(opts.interval) || opts.interval <= 0)) {
         return die(new Error(`--interval must be a positive number of seconds (got ${opts.interval})`));
       }
-      await watchTask(task, opts.interval ? opts.interval * 1000 : DEFAULT_POLL_MS, opts.json);
+      await watchTask(task, opts.interval ? opts.interval * 1000 : DEFAULT_POLL_MS, opts.json, {
+        autoContinue: !!opts.continue,
+        yes: opts.yes,
+      });
     } catch (err) {
       die(err);
     }

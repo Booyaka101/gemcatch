@@ -339,14 +339,18 @@ function citationsOf(interaction) {
 
 function textOf(interaction, opts) {
   const isAgent = Boolean((opts && opts.isAgent) || (interaction && interaction.agent));
-  if (isAgent) {
-    const fromSteps = textFromSteps(interaction && interaction.steps, { multiHop: false });
+  const steps = interaction && interaction.steps;
+  // On agent runs, skip SDK-synthesised output_text so interim drafts stay out.
+  // On multi-hop model runs, prefer joining all `model_output` steps when >1
+  // exist because SDK output_text stops if an intermediate non-thought step appears.
+  if (isAgent || answerSteps(steps).filter((s) => s && s.type === 'model_output').length > 1) {
+    const fromSteps = textFromSteps(steps, { multiHop: !isAgent });
     if (fromSteps) return fromSteps;
   }
   if (interaction && typeof interaction.output_text === 'string' && interaction.output_text) {
     return interaction.output_text;
   }
-  return textFromSteps(interaction && interaction.steps, { multiHop: !isAgent });
+  return textFromSteps(steps, { multiHop: !isAgent });
 }
 
 // With agent_config.visualization the agent's charts come back as image content
