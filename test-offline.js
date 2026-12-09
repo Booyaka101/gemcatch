@@ -128,7 +128,7 @@ const server = http.createServer((req, res) => {
     res.end();
   };
 
-  if (/environment-.*:download/.test(url)) {
+  if (/environment-[^:]*:download/.test(url)) {
     deprecatedEnvHits += 1;
     return send(404, { error: { code: 404, message: 'deprecated environment download endpoint must never be called' } });
   }
