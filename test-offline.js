@@ -19,6 +19,7 @@ const path = require('path');
 const assert = require('assert');
 const { spawn } = require('child_process');
 const Database = require('better-sqlite3');
+const tar = require('./tar');
 
 const ANSWER = 'This week in AI: the Interactions API shipped background execution.';
 // An agent's report lives in the FINAL step; the interim steps hold the plan
@@ -36,16 +37,27 @@ const PLAN_TEXT =
   '2. Map the UK regulator-led approach.\n3. Compare obligation by obligation.';
 // The mock accepts exactly the documented preview ids; anything else 4xxes,
 // like the real API would for a bad agent id.
-const KNOWN_AGENTS = new Set(['deep-research-preview-04-2026', 'deep-research-max-preview-04-2026']);
+const KNOWN_AGENTS = new Set([
+  'deep-research-preview-04-2026',
+  'deep-research-max-preview-04-2026',
+  'antigravity-preview-09-2026',
+]);
 const HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'gemcatch-test-'));
 
 let seq = 0;
+let envSeq = 0;
 let getHits = 0;
 let keyRejects = 0;
 let flaky503s = 0;
 let agentRejects = 0;
 let prevRejects = 0;
+let sseCreateHits = 0;
+let sseResumeHits = 0;
+let deprecatedEnvHits = 0;
+const sseRequests = [];
+const envDownloadRequests = [];
 const interactions = new Map(); // id -> {status, pollsLeft, text, model, system, agent, deleted}
+const envFiles = new Map(); // envId -> { files?: Record<string, Buffer|string>, rawTar?: Buffer }
 // Every create body exactly as it arrived, for the byte-level snapshots.
 const bodies = [];
 // The Files API side: upload sessions by path, finished files by name.
@@ -97,7 +109,69 @@ const server = http.createServer((req, res) => {
     return send(400, [{ error: { code: 400, message: 'API key not valid. Please pass a valid API key.' } }]);
   }
 
-  const url = decodeURIComponent(req.url);
+  const [rawPath, rawQuery = ''] = req.url.split('?');
+  const url = decodeURIComponent(rawPath);
+  const query = new URLSearchParams(rawQuery);
+  const sseSend = (events) => {
+    res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' });
+    for (const ev of events) {
+      if (ev === '[DONE]') {
+        res.write('data: [DONE]\n\n');
+      } else {
+        const lines = [];
+        if (ev.event_type) lines.push(`event: ${ev.event_type}`);
+        if (ev.event_id) lines.push(`id: ${ev.event_id}`);
+        lines.push(`data: ${JSON.stringify(ev)}`);
+        res.write(lines.join('\n') + '\n\n');
+      }
+    }
+    res.end();
+  };
+
+  if (/environment-.*:download/.test(url)) {
+    deprecatedEnvHits += 1;
+    return send(404, { error: { code: 404, message: 'deprecated environment download endpoint must never be called' } });
+  }
+
+  // Non-deprecated Environment Files API: GET /v1beta/environments/{envId}/files[/{subpath}]?alt=media[&recursive=true]
+  const envMatch = /^\/environments\/([^/]+)\/files(?:\/(.*))?$/.exec(url);
+  if (req.method === 'GET' && envMatch) {
+    envDownloadRequests.push({ url, alt: query.get('alt'), recursive: query.get('recursive') });
+    if (query.get('alt') !== 'media') {
+      return send(400, { error: { code: 400, message: 'alt=media is required to download environment files' } });
+    }
+    const envId = envMatch[1];
+    const subpath = (envMatch[2] || '').replace(/^\/+|\/+$/g, '');
+    const recursive = query.get('recursive') === 'true';
+    const box = envFiles.get(envId);
+    if (!box) return send(404, { error: { code: 404, message: `Environment ${envId} not found.` } });
+    if (box.rawTar) {
+      res.writeHead(200, { 'Content-Type': 'application/x-tar' });
+      res.end(box.rawTar);
+      return;
+    }
+    const allFiles = box.files || {};
+    if (subpath && Object.prototype.hasOwnProperty.call(allFiles, subpath)) {
+      res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
+      res.end(allFiles[subpath]);
+      return;
+    }
+    const prefix = subpath ? `${subpath}/` : '';
+    const entries = [];
+    for (const [k, v] of Object.entries(allFiles)) {
+      if (!k.startsWith(prefix)) continue;
+      const rel = k.slice(prefix.length);
+      if (!recursive && rel.includes('/')) continue;
+      entries.push({ name: k, content: v });
+    }
+    if (!entries.length && subpath) {
+      return send(404, { error: { code: 404, message: `Path '${subpath}' not found in environment ${envId}.` } });
+    }
+    const packed = tar.pack(entries);
+    res.writeHead(200, { 'Content-Type': 'application/x-tar' });
+    res.end(packed);
+    return;
+  }
 
   // Files API: start a resumable upload, then read the file back until ACTIVE.
   if (req.method === 'POST' && url === '/upload/files') {
@@ -202,11 +276,37 @@ const server = http.createServer((req, res) => {
         agentRejects += 1;
         return send(400, { error: { code: 400, message: `Unknown agent id: ${body.agent}.` } });
       }
-      // Collaborative planning is an agent_config field, not a top-level one,
-      // and the docs send the whole block with it. An ordinary run sends no
-      // agent_config at all, which is why its absence is not an error.
+      // Antigravity agent_config + environment validation
       const cfg = body.agent_config;
-      if (cfg !== undefined) {
+      if (body.agent === 'antigravity-preview-09-2026') {
+        if (body.tools) {
+          for (const t of body.tools) {
+            if (t.type === 'mcp_server') {
+              assert(/^[a-z0-9_-]+$/.test(t.name), `Antigravity MCP server name must match ^[a-z0-9_-]+$: ${t.name}`);
+            }
+          }
+        }
+        if (cfg !== undefined) {
+          assert.strictEqual(cfg.type, 'antigravity', 'Antigravity uses agent_config.type="antigravity"');
+          assert(!('collaborative_planning' in cfg), 'Antigravity must not send collaborative_planning');
+          assert(!('visualization' in cfg), 'Antigravity must not send visualization');
+          if (cfg.model !== undefined) {
+            const okModels = [
+              'gemini-4-hydrogen',
+              'gemini-4-carbon',
+              'gemini-4-argon',
+              'gemini-4-neon',
+              'gemini-3.8-flash',
+              'gemini-3.6-flash',
+              'gemini-3.5-flash-lite',
+            ];
+            assert(okModels.includes(cfg.model), `valid antigravity model: ${cfg.model}`);
+          }
+        }
+      } else if (cfg !== undefined) {
+        // Collaborative planning is an agent_config field, not a top-level one,
+        // and the docs send the whole block with it. An ordinary run sends no
+        // agent_config at all, which is why its absence is not an error.
         assert(body.agent, 'agent_config only applies to an agent run');
         assert.strictEqual(cfg.type, 'deep-research', 'agent_config.type per the docs');
         assert('collaborative_planning' in cfg || 'visualization' in cfg, 'agent_config is sent only to say something');
@@ -245,12 +345,27 @@ const server = http.createServer((req, res) => {
         }
       }
       const id = `int_${++seq}`;
+      const isAg = body.agent === 'antigravity-preview-09-2026';
+      let environmentId = null;
+      if (body.environment) {
+        environmentId = body.environment === 'remote' ? `env_${++envSeq}` : body.environment;
+        if (!envFiles.has(environmentId)) {
+          envFiles.set(environmentId, {
+            files: {
+              'report.md': `# Sandbox Report for ${id}\nAll checks passed.\n`,
+              'out/summary.txt': `summary from ${environmentId}`,
+              'out/nested/data.json': JSON.stringify({ ok: true, id }),
+            },
+          });
+        }
+      }
       const contHopIndex = prevInteraction && body.continuation_token ? (prevInteraction.contHopIndex || 0) + 1 : 0;
       const initStatus = /QUEUED/.test(prompt) ? 'queued' : 'in_progress';
       const reqCont = /REQCONT2/.test(prompt) ? contHopIndex < 2 : /REQCONT/.test(prompt) && contHopIndex === 0;
       const reqContEmpty = /REQCONT_SILENT/.test(prompt) && contHopIndex === 0;
       const incompleteCont = /INCOMPLETE_CONT/.test(prompt) && contHopIndex === 0;
-      interactions.set(id, {
+      const sseMode = /SSE_/.test(prompt) || (isAg && /STREAM_AG/.test(prompt));
+      const itObj = {
         status: initStatus,
         prompt,
         queuedLeft: /QUEUED/.test(prompt) ? 1 : 0,
@@ -268,6 +383,13 @@ const server = http.createServer((req, res) => {
         hardFailLeft: /HARDFAIL/.test(prompt) ? Infinity : /WATCHWEDGE/.test(prompt) ? 4 : 0,
         model: body.model,
         agent: body.agent,
+        agentConfig: body.agent_config,
+        environmentId,
+        sseMode,
+        sseDrop: /SSE_DROP/.test(prompt),
+        sseDoneWhileDown: /SSE_DONE_WHILE_DOWN/.test(prompt),
+        sseErr: /SSE_ERR/.test(prompt),
+        sseResumed: false,
         generationConfig: body.generation_config,
         planning: !!(cfg && cfg.collaborative_planning),
         previousInteractionId: body.previous_interaction_id,
@@ -288,8 +410,112 @@ const server = http.createServer((req, res) => {
         // CHART: the report comes back with a chart, and a draft with another.
         chart: /CHART/.test(prompt),
         jpeg: /JPEGCHART/.test(prompt),
-      });
-      send(200, { id, status: initStatus });
+      };
+      interactions.set(id, itObj);
+      if (body.stream === true && sseMode) {
+        sseCreateHits += 1;
+        sseRequests.push({ method: 'POST', id, stream: true });
+        if (itObj.sseErr) {
+          return sseSend([
+            {
+              event_type: 'interaction.created',
+              event_id: 'evt_1',
+              interaction: { id, status: 'in_progress', ...(body.agent ? { agent: body.agent } : {}), ...(environmentId ? { environment_id: environmentId } : {}) },
+            },
+            {
+              event_type: 'step.delta',
+              event_id: 'evt_2',
+              index: 0,
+              delta: { type: 'thought_summary', content: { type: 'text', text: 'Inspecting workspace...\n' } },
+            },
+            {
+              event_type: 'interaction.error',
+              event_id: 'evt_3',
+              error: { code: 400, message: `Sandbox failed with tools ${JSON.stringify(body.tools || [])}` },
+            },
+          ]);
+        }
+        if (itObj.sseDrop || itObj.sseDoneWhileDown) {
+          if (itObj.sseDoneWhileDown) {
+            itObj.status = 'completed';
+            itObj.pollsLeft = 0;
+          }
+          return sseSend([
+            {
+              event_type: 'interaction.created',
+              event_id: 'evt_1',
+              interaction: { id, status: 'in_progress', ...(body.agent ? { agent: body.agent } : {}), ...(environmentId ? { environment_id: environmentId } : {}) },
+            },
+            {
+              event_type: 'step.start',
+              event_id: 'evt_2',
+              index: 0,
+              step: { type: 'thought' },
+            },
+            {
+              event_type: 'step.delta',
+              event_id: 'evt_3',
+              index: 0,
+              delta: { type: 'thought_summary', content: { type: 'text', text: 'Initial thought before timeout...\n' } },
+            },
+          ]);
+        }
+        itObj.status = 'completed';
+        itObj.pollsLeft = 0;
+        const answerText = isAg ? AGENT_ANSWER : ANSWER;
+        const withTools = /SSE_TOOLS/.test(prompt);
+        const withImage = /SSE_IMAGE/.test(prompt);
+        const events = [
+          {
+            event_type: 'interaction.created',
+            event_id: 'evt_1',
+            interaction: { id, status: 'in_progress', ...(body.agent ? { agent: body.agent } : {}), ...(environmentId ? { environment_id: environmentId } : {}) },
+          },
+          {
+            event_type: 'step.start',
+            event_id: 'evt_2',
+            index: 0,
+            step: { type: 'thought' },
+          },
+          {
+            event_type: 'step.delta',
+            event_id: 'evt_3',
+            index: 0,
+            delta: { type: 'thought_summary', content: { type: 'text', text: 'Synthesizing answer...\n' } },
+          },
+        ];
+        if (withTools) {
+          events.push(
+            { event_type: 'step.start', event_id: 'evt_t1', index: 1, step: { type: 'code_execution_call' } },
+            { event_type: 'step.start', event_id: 'evt_t2', index: 2, step: { type: 'mcp_server_tool_call', server_name: 'mcp-example-com', name: 'search' } }
+          );
+        }
+        const outIdx = withTools ? 3 : 1;
+        events.push(
+          { event_type: 'step.start', event_id: 'evt_4', index: outIdx, step: { type: 'model_output' } },
+          { event_type: 'step.delta', event_id: 'evt_5', index: outIdx, delta: { type: 'text', text: answerText } }
+        );
+        if (withImage) {
+          events.push({ event_type: 'step.delta', event_id: 'evt_img', index: outIdx, delta: { type: 'image', data: PNG_B64, mime_type: 'image/png' } });
+        }
+        events.push(
+          {
+            event_type: 'interaction.completed',
+            event_id: 'evt_6',
+            interaction: {
+              id,
+              status: 'completed',
+              ...(body.agent ? { agent: body.agent } : {}),
+              ...(environmentId ? { environment_id: environmentId } : {}),
+              ...(withImage ? { steps: [{ type: 'model_output', content: [{ type: 'text', text: answerText }] }] } : {}),
+              usage: { total_tokens: 77 },
+            },
+          },
+          '[DONE]'
+        );
+        return sseSend(events);
+      }
+      send(200, { id, status: initStatus, ...(environmentId ? { environment_id: environmentId } : {}) });
     });
     return;
   }
@@ -309,9 +535,11 @@ const server = http.createServer((req, res) => {
     return send(200, {});
   }
 
-  // poll
+  // poll or resumable SSE stream
   if (req.method === 'GET') {
-    getHits += 1;
+    const isStreamGet = query.get('stream') === 'true';
+    const lastEv = query.get('last_event_id') || null;
+    if (!isStreamGet) getHits += 1;
     const it = interactions.get(idPart);
     if (!it) return send(404, { error: { code: 404, message: 'Interaction not found.' } });
     // WATCHWEDGE/HARDFAIL: a 500 that, with retries off, surfaces straight to
@@ -320,6 +548,46 @@ const server = http.createServer((req, res) => {
     if (it.hardFailLeft > 0) {
       it.hardFailLeft -= 1;
       return send(500, { error: { code: 500, message: 'Internal error. Please try again.' } });
+    }
+    if (isStreamGet && it.sseMode) {
+      sseResumeHits += 1;
+      sseRequests.push({ method: 'GET', id: idPart, stream: true, lastEventId: lastEv });
+      it.sseResumed = true;
+      it.status = 'completed';
+      it.pollsLeft = 0;
+      const finalTxt = it.agent ? AGENT_ANSWER : 'Streamed result after resume';
+      return sseSend([
+        {
+          event_type: 'step.delta',
+          event_id: 'evt_4',
+          index: 0,
+          delta: { type: 'thought', text: `Resumed after ${lastEv || 'none'}\n` },
+        },
+        {
+          event_type: 'step.start',
+          event_id: 'evt_5',
+          index: 1,
+          step: { type: 'model_output' },
+        },
+        {
+          event_type: 'step.delta',
+          event_id: 'evt_6',
+          index: 1,
+          delta: { type: 'text', text: finalTxt },
+        },
+        {
+          event_type: 'interaction.completed',
+          event_id: 'evt_7',
+          interaction: {
+            id: idPart,
+            status: 'completed',
+            ...(it.agent ? { agent: it.agent } : {}),
+            ...(it.environmentId ? { environment_id: it.environmentId } : {}),
+            usage: { total_tokens: 99 },
+          },
+        },
+        '[DONE]',
+      ]);
     }
     // Retry-After: 0 keeps the suite fast while still exercising the header.
     if (it.flakyLeft > 0) {
@@ -408,6 +676,7 @@ From ${cited}.`;
       return send(200, {
         id: idPart,
         ...(it.omitAgentOnGet ? {} : { agent: it.agent }),
+        ...(it.environmentId ? { environment_id: it.environmentId } : {}),
         status: 'completed',
         previous_interaction_id: it.previousInteractionId,
         tools: it.tools,
@@ -1842,19 +2111,19 @@ async function submit(prompt, args, extra) {
   // ========================================================================
   // Research over your own data (0.6.0)
   // ========================================================================
+  const promptOfBody = (b) => (b.input === undefined ? '' : typeof b.input === 'string' ? b.input : b.input[0].text);
+  // The last create body sent for this prompt, raw and parsed.
+  const sentFor = (prompt) => {
+    const hits = bodies.map((raw) => ({ raw, json: JSON.parse(raw) })).filter((b) => promptOfBody(b.json) === prompt);
+    assert(hits.length, `no request was sent for '${prompt}'`);
+    return hits[hits.length - 1];
+  };
+  const failOf = (args, extra) => cli(args, extra).then(
+    (r) => assert.fail(`expected a non-zero exit from ${args.join(' ')}: ${r.stdout}`),
+    (e) => e
+  );
   {
     const sources = require('./sources');
-    const promptOfBody = (b) => (typeof b.input === 'string' ? b.input : b.input[0].text);
-    // The last create body sent for this prompt, raw and parsed.
-    const sentFor = (prompt) => {
-      const hits = bodies.map((raw) => ({ raw, json: JSON.parse(raw) })).filter((b) => promptOfBody(b.json) === prompt);
-      assert(hits.length, `no request was sent for '${prompt}'`);
-      return hits[hits.length - 1];
-    };
-    const failOf = (args, extra) => cli(args, extra).then(
-      (r) => assert.fail(`expected a non-zero exit from ${args.join(' ')}: ${r.stdout}`),
-      (e) => e
-    );
     const oneLine = (e) => {
       assert.strictEqual(e.code, 1, `exit 1: ${e.stderr}`);
       assert.strictEqual(e.stderr.trim().split('\n').length, 1, `exactly one line: ${e.stderr}`);
@@ -2786,13 +3055,13 @@ async function submit(prompt, args, extra) {
 
     // Follow-up via approved plan id routes to its approved report + explicit -m & --thinking-level
     const fu2Run = await cli(
-      ['followup', fuPlanId, 'Compare fines by country', '-m', 'gemini-4-carbon', '--thinking-level', 'xhigh', '-w', '--json'],
+      ['followup', fuPlanId, 'Compare fines by country', '-m', 'gemini-4-neon', '--thinking-level', 'xhigh', '-w', '--json'],
       { env: fuEnv }
     );
     const fu2Json = JSON.parse(fu2Run.stdout);
     const fu2Row = qget(fuEnv.GEMCATCH_HOME, 'SELECT * FROM tasks WHERE id = ?', fu2Json.id);
     assert.strictEqual(fu2Row.parent_id, fuReportId, 'approved plan id routes to its approved report');
-    assert.strictEqual(fu2Row.model, 'gemini-4-carbon');
+    assert.strictEqual(fu2Row.model, 'gemini-4-neon');
     assert.strictEqual(fu2Row.thinking_level, 'xhigh');
     assert.deepStrictEqual(sentFor('Compare fines by country').json.generation_config, { thinking_level: 'xhigh' });
 
@@ -3107,6 +3376,321 @@ async function submit(prompt, args, extra) {
     ok('a v0.7.0 tasks.db migrates to 0.8.0 adding max_output_tokens and continuation_token without losing rows');
   }
 
+  // ========================================================================
+  // v0.10.0: SSE streaming, Antigravity agent, artifacts tar download & models
+  // ========================================================================
+  {
+    const v09Env = { GEMCATCH_HOME: path.join(HOME, 'v090'), GEMCATCH_MODEL: '' };
+    const {
+      validateThinkingLevel,
+      validateAgentModel,
+      ANTIGRAVITY_MODELS,
+    } = require('./gemini');
+
+    // ---- Model & thinking level validation matrix ----
+    assert.strictEqual(validateThinkingLevel('xhigh', 'gemini-4-hydrogen'), 'xhigh');
+    assert.strictEqual(validateThinkingLevel('xhigh', 'gemini-4-neon'), 'xhigh');
+    assert.strictEqual(validateThinkingLevel('high', 'gemini-4-carbon'), 'high');
+    assert.strictEqual(validateThinkingLevel('high', 'gemini-4-argon'), 'high');
+    assert.strictEqual(validateThinkingLevel('medium', 'gemini-3.8-flash'), 'medium');
+    assert.strictEqual(validateThinkingLevel('minimal', 'gemini-3.6-flash'), 'minimal');
+    assert.throws(() => validateThinkingLevel('xhigh', 'gemini-4-carbon'), /gemini-4-carbon/);
+    assert.throws(() => validateThinkingLevel('xhigh', 'gemini-4-argon'), /gemini-4-argon/);
+    assert.throws(() => validateThinkingLevel('xhigh', 'gemini-3.8-flash'), /gemini-3\.8-flash/);
+    assert.throws(() => validateThinkingLevel('minimal', 'gemini-4-neon'), /gemini-4-neon/);
+    const cliXhighBad = await failOf(
+      ['research', 'xhigh carbon', '-m', 'gemini-4-carbon', '--thinking-level', 'xhigh'],
+      { env: v09Env }
+    );
+    assert(/not supported on gemini-4-carbon/.test(cliXhighBad.stderr), cliXhighBad.stderr);
+    await cli(['research', 'neon xhigh ok', '-m', 'gemini-4-neon', '--thinking-level', 'xhigh'], { env: v09Env });
+    assert.strictEqual(sentFor('neon xhigh ok').json.model, 'gemini-4-neon');
+    await cli(['research', 'flash 38 ok', '-m', 'gemini-3.8-flash', '--thinking-level', 'high'], { env: v09Env });
+    assert.strictEqual(sentFor('flash 38 ok').json.model, 'gemini-3.8-flash');
+    assert.strictEqual(validateAgentModel('gemini-4-neon', 'antigravity-preview-09-2026'), 'gemini-4-neon');
+    assert.throws(() => validateAgentModel('gemini-9-unknown', 'antigravity-preview-09-2026'), /invalid --agent-model/);
+    assert.strictEqual(ANTIGRAVITY_MODELS.length, 7);
+    ok('v0.10.0 model matrix: xhigh restricted to hydrogen/neon, carbon/argon/3.8-flash accept low|medium|high');
+
+    // ---- v0.8.0 -> v0.10.0 DB migration ----
+    const v080 = path.join(HOME, 'v080');
+    fs.mkdirSync(v080, { recursive: true });
+    const v080Db = new Database(path.join(v080, 'tasks.db'));
+    v080Db.exec(
+      "CREATE TABLE tasks (id TEXT PRIMARY KEY, prompt TEXT, interaction_id TEXT, status TEXT DEFAULT 'pending', " +
+        'result TEXT, created_at INTEGER, model TEXT, system_instruction TEXT, tag TEXT, error TEXT, usage TEXT, ' +
+        'updated_at INTEGER, agent TEXT, citations TEXT, collaborative_planning INTEGER, previous_interaction_id TEXT, ' +
+        "kind TEXT DEFAULT 'task', parent_id TEXT, tools_json TEXT, attachments_json TEXT, visualization TEXT, images_json TEXT, " +
+        'thinking_level TEXT, max_output_tokens INTEGER, continuation_token TEXT)'
+    );
+    v080Db
+      .prepare('INSERT INTO tasks (id, prompt, interaction_id, status, result, created_at, model, kind) VALUES (?,?,?,?,?,?,?,?)')
+      .run('pre09001', 'a 0.8.0 task', 'int_legacy_08', 'completed', '0.8 answer', 100, 'gemini-4-hydrogen', 'task');
+    v080Db.close();
+    const v080Rows = JSON.parse(await out(['list', '--json'], { env: { GEMCATCH_HOME: v080 } }));
+    assert.strictEqual(v080Rows.length, 1);
+    assert.strictEqual(v080Rows[0].last_event_id, null);
+    assert.strictEqual(v080Rows[0].environment_id, null);
+    assert.strictEqual(v080Rows[0].agent_model, null);
+    ok('v0.8.0 tasks.db migrates cleanly to 0.10.0 without losing existing rows');
+
+    // ---- Resumable SSE streaming, reconnect via last_event_id, --no-stream, error redaction ----
+    const sseDirect = await cli(['research', 'SSE_THOUGHT simple stream', '-w'], { env: v09Env });
+    assert.strictEqual(sseDirect.stdout.trim(), ANSWER, 'SSE final answer goes cleanly to stdout');
+    assert(/Synthesizing answer/.test(sseDirect.stderr), `thought summary streams to stderr: ${sseDirect.stderr}`);
+    assert(!/Synthesizing answer/.test(sseDirect.stdout), 'stdout stays free of thought summaries');
+    const sseDirectRow = qget(v09Env.GEMCATCH_HOME, "SELECT * FROM tasks WHERE prompt = 'SSE_THOUGHT simple stream'");
+    assert.strictEqual(sseDirectRow.last_event_id, 'evt_6', 'last_event_id checkpoint persisted in SQLite');
+
+    // Premature SSE drop after evt_3 triggers status poll + GET ?stream=true&last_event_id=evt_3 reconnect
+    const beforeResumeHits = sseResumeHits;
+    const sseDropRun = await cli(['research', 'SSE_DROP reconnect test', '-w'], { env: v09Env });
+    assert.strictEqual(sseDropRun.stdout.trim(), 'Streamed result after resume', 'reconnected SSE recovers full text');
+    assert(/Initial thought before timeout/.test(sseDropRun.stderr), 'pre-drop thought emitted to stderr');
+    assert(/reconnecting stream from evt_3/.test(sseDropRun.stderr), `reconnect logged to stderr: ${sseDropRun.stderr}`);
+    assert(/Resumed after evt_3/.test(sseDropRun.stderr), 'resumed thought emitted to stderr');
+    assert.strictEqual(sseResumeHits, beforeResumeHits + 1, 'reconnect hit GET ?stream=true once');
+    const sseDropRow = qget(v09Env.GEMCATCH_HOME, "SELECT * FROM tasks WHERE prompt = 'SSE_DROP reconnect test'");
+    assert.strictEqual(sseDropRow.last_event_id, 'evt_7');
+
+    // Stream drops after evt_2 while interaction completes server-side -> poll catches completion
+    const sseDoneDown = await cli(['research', 'SSE_DONE_WHILE_DOWN race finish', '-w'], { env: v09Env });
+    assert.strictEqual(sseDoneDown.stdout.trim(), ANSWER);
+
+    // watch <id> resuming directly from SQLite last_event_id
+    const resumeId = idOf(await out(['research', 'SSE_DROP resume watch'], { env: v09Env }));
+    const rdb = new Database(path.join(v09Env.GEMCATCH_HOME, 'tasks.db'));
+    rdb.prepare("UPDATE tasks SET last_event_id = 'evt_saved' WHERE id = ?").run(resumeId);
+    rdb.close();
+    const watchResumed = await cli(['watch', resumeId], { env: v09Env });
+    assert.strictEqual(watchResumed.stdout.trim(), 'Streamed result after resume');
+    assert(/Resumed after evt_saved/.test(watchResumed.stderr), watchResumed.stderr);
+
+    // --no-stream forces polling instead of SSE even when SSE prompt token is present
+    const noStreamBeforeSse = sseCreateHits;
+    const noStreamRun = await cli(['research', 'SSE_THOUGHT poll override', '-w', '--no-stream'], { env: v09Env });
+    assert.strictEqual(sseCreateHits, noStreamBeforeSse, '--no-stream must skip SSE streaming');
+    assert.strictEqual(noStreamRun.stdout.trim(), ANSWER);
+
+    // SSE interaction.error redacts MCP secrets from stderr and SQLite
+    const sseErrRun = await failOf(
+      [
+        'research',
+        'SSE_ERR leak check',
+        '-a',
+        'antigravity',
+        '--yes',
+        '-w',
+        '--mcp',
+        'https://mcp.example.com/mcp',
+        '--mcp-header',
+        'Authorization: Bearer SSE_SUPER_SECRET_TOKEN',
+      ],
+      { env: v09Env }
+    );
+    assert(!/SSE_SUPER_SECRET_TOKEN/.test(sseErrRun.stderr), `secret leaked on stderr: ${sseErrRun.stderr}`);
+    assert(/\*\*\*/.test(sseErrRun.stderr), `expected redacted error: ${sseErrRun.stderr}`);
+    const sseErrRow = qget(v09Env.GEMCATCH_HOME, "SELECT status, error FROM tasks WHERE prompt = 'SSE_ERR leak check'");
+    assert.strictEqual(sseErrRow.status, 'failed');
+    assert(!/SSE_SUPER_SECRET_TOKEN/.test(sseErrRow.error || '') && /\*\*\*/.test(sseErrRow.error || ''));
+    ok('resumable SSE streaming, last_event_id checkpoints, reconnects, --no-stream, and stream secret scrubbing work end-to-end');
+
+    // ---- Antigravity agent, validations, followups & artifact downloads ----
+    const agBadCmds = [
+      [['research', 'bad1', '--agent-model', 'gemini-4-carbon'], /--agent-model applies to --agent runs/],
+      [['research', 'bad2', '-a', 'deep-research', '--agent-model', 'gemini-4-carbon', '--yes'], /applies to antigravity/],
+      [['research', 'bad3', '-a', 'antigravity', '--agent-model', 'gemini-unknown', '--yes'], /invalid --agent-model/],
+      [['research', 'bad4', '-a', 'antigravity', '--plan', '--yes'], /--plan applies to Deep Research/],
+      [['research', 'bad5', '-a', 'antigravity', '--visualize', '--yes'], /--visualize applies to Deep Research/],
+      [['research', 'bad6', '--env', 'remote'], /--env applies to --agent runs/],
+      [['research', 'bad7', '-a', 'deep-research', '--env', 'remote', '--yes'], /--env applies to antigravity/],
+      [
+        ['research', 'bad8', '-a', 'antigravity', '--yes', '--mcp', 'https://mcp.example.com', '--mcp-name', 'Bad.Name'],
+        /must match \^\[a-z0-9_-\]\+\$/,
+      ],
+    ];
+    for (const [args, re] of agBadCmds) {
+      const bad = await failOf(args, { env: v09Env });
+      assert(re.test(bad.stderr), `${args.join(' ')}: ${bad.stderr}`);
+    }
+
+    // Dry-run & spend confirmation for antigravity
+    const agDry = await out(
+      ['research', 'build cli app', '-a', 'antigravity', '--agent-model', 'gemini-4-carbon', '--env', 'remote', '--dry-run'],
+      { env: v09Env }
+    );
+    assert(/antigravity-preview-09-2026/.test(agDry) && /gemini-4-carbon/.test(agDry) && /token-billed/.test(agDry), agDry);
+    const agDryJson = JSON.parse(
+      await out(
+        ['research', 'build cli app', '-a', 'antigravity', '--agent-model', 'gemini-4-carbon', '--dry-run', '--json'],
+        { env: v09Env }
+      )
+    );
+    assert.strictEqual(agDryJson.agent, 'antigravity-preview-09-2026');
+    assert.strictEqual(agDryJson.agent_model, 'gemini-4-carbon');
+    assert.strictEqual(agDryJson.environment, 'remote');
+
+    // Submit & watch streamed Antigravity run with standalone --no-web + derived lowercase MCP name
+    const agRun = await cli(
+      [
+        'research',
+        'STREAM_AG build sandbox report',
+        '-a',
+        'antigravity',
+        '--agent-model',
+        'gemini-4-carbon',
+        '--no-web',
+        '--mcp',
+        'https://mcp.example.com/mcp',
+        '--mcp-header',
+        'Authorization: Bearer AG_SECRET_VALUE_99',
+        '--yes',
+        '-w',
+      ],
+      { env: v09Env }
+    );
+    assert.strictEqual(agRun.stdout.trim(), AGENT_ANSWER);
+    const agSent = sentFor('STREAM_AG build sandbox report').json;
+    assert.strictEqual(agSent.agent, 'antigravity-preview-09-2026');
+    assert.strictEqual(agSent.environment, 'remote');
+    assert.deepStrictEqual(agSent.agent_config, { type: 'antigravity', model: 'gemini-4-carbon' });
+    assert.strictEqual(
+      agSent.tools.find((t) => t.type === 'mcp_server').name,
+      'mcp-example-com',
+      'derived MCP name normalized to ^[a-z0-9_-]+$ on antigravity'
+    );
+    const agRow = qget(v09Env.GEMCATCH_HOME, "SELECT * FROM tasks WHERE prompt = 'STREAM_AG build sandbox report'");
+    assert(agRow.environment_id && /^env_/.test(agRow.environment_id), `expected persisted environment_id: ${JSON.stringify(agRow)}`);
+    assert.strictEqual(agRow.agent_model, 'gemini-4-carbon');
+
+    // list displays antigravity + env source tag + redacted MCP headers
+    const agList = await out(['list'], { env: v09Env });
+    assert(/\bantigravity\b/.test(agList) && /\benv\b/.test(agList), agList);
+
+    // Chained followup on Antigravity keeps BOTH agent, previous_interaction_id, AND environment
+    const agFuRejectModel = await failOf(['followup', agRow.id, 'bad model', '-m', 'gemini-4-hydrogen', '--yes'], {
+      env: v09Env,
+    });
+    assert(/--model cannot follow up an antigravity task/.test(agFuRejectModel.stderr), agFuRejectModel.stderr);
+    const agFu = JSON.parse(
+      await out(
+        ['followup', agRow.id, 'Add unit tests inside sandbox', '--agent-model', 'gemini-4-neon', '--yes', '--json'],
+        { env: v09Env }
+      )
+    );
+    const agFuSent = sentFor('Add unit tests inside sandbox').json;
+    assert.strictEqual(agFuSent.agent, 'antigravity-preview-09-2026');
+    assert.strictEqual(agFuSent.previous_interaction_id, agRow.interaction_id);
+    assert.strictEqual(agFuSent.environment, agRow.environment_id);
+    assert.deepStrictEqual(agFuSent.agent_config, { type: 'antigravity', model: 'gemini-4-neon' });
+    await out(['watch', agFu.id], { env: v09Env });
+
+    // Standalone --no-web works on antigravity without --mcp/--attach (sandbox tools active)
+    await out(['research', 'offline script test', '-a', 'antigravity', '--no-web', '--yes', '--json'], { env: v09Env });
+
+    // ---- artifacts command (raw file, tar extract, recursive, raw.tar save, path-traversal protection) ----
+    const artDir = path.join(HOME, 'artifacts-out');
+    const singleFileOut = path.join(HOME, 'single-report.md');
+    const singleArt = JSON.parse(
+      await out(['artifacts', agRow.id, '--path', 'report.md', '--out', singleFileOut, '--json'], { env: v09Env })
+    );
+    assert.strictEqual(singleArt.format, 'file');
+    assert(fs.readFileSync(singleFileOut, 'utf8').includes('Sandbox Report'), 'single artifact file saved cleanly');
+
+    const recArt = JSON.parse(
+      await out(['artifacts', agRow.id, '--recursive', '--out', artDir, '--json'], { env: v09Env })
+    );
+    assert.strictEqual(recArt.format, 'tar');
+    assert.strictEqual(
+      fs.readFileSync(path.join(artDir, 'out', 'summary.txt'), 'utf8'),
+      `summary from ${agRow.environment_id}`
+    );
+    assert.strictEqual(
+      JSON.parse(fs.readFileSync(path.join(artDir, 'out', 'nested', 'data.json'), 'utf8')).ok,
+      true
+    );
+
+    const rawTarOut = path.join(HOME, 'snapshot.tar');
+    const rawTarRes = JSON.parse(
+      await out(['artifacts', agRow.id, '--recursive', '--out', rawTarOut, '--json'], { env: v09Env })
+    );
+    assert.strictEqual(rawTarRes.format, 'tar');
+    assert(tar.isTarArchive(fs.readFileSync(rawTarOut)), 'raw .tar output is a valid tar archive');
+    assert.strictEqual(deprecatedEnvHits, 0, 'never calls deprecated /files/environment-{id}:download');
+
+    // Reject path traversal & symlink attacks in tar archives (both unit & E2E CLI)
+    const paxEntry = (key, value) => {
+      const prefix = `${key}=${value}\n`;
+      const baseBytes = Buffer.byteLength(prefix, 'utf8');
+      let total = baseBytes + String(baseBytes).length + 1;
+      while (String(total).length + 1 + baseBytes !== total) {
+        total = baseBytes + String(total).length + 1;
+      }
+      return Buffer.from(`${total} ${prefix}`, 'utf8');
+    };
+    const paxValidArchive = tar.pack([
+      { name: 'pax_header_utf8', type: 'x', content: paxEntry('path', 'café/résumé.txt') },
+      { name: 'placeholder.txt', content: 'utf8 ok' },
+    ]);
+    const paxUtf8Dir = path.join(HOME, 'pax-utf8-ok');
+    const paxOut = tar.extract(paxValidArchive, paxUtf8Dir);
+    assert.deepStrictEqual(paxOut.map((e) => e.path), ['café/résumé.txt']);
+    assert.strictEqual(fs.readFileSync(path.join(paxUtf8Dir, 'café', 'résumé.txt'), 'utf8'), 'utf8 ok');
+
+    const maliciousArchives = [
+      tar.pack([
+        { name: 'good.txt', content: 'ok' },
+        { name: '../escaped.txt', content: 'pwn' },
+      ]),
+      tar.pack([{ name: '/etc/passwd', content: 'root' }]),
+      tar.pack([{ name: 'C:\\evil.txt', content: 'win' }]),
+      tar.pack([{ name: 'sym', content: '', type: '2' }]),
+      tar.pack([
+        { name: 'pax_header_evil', type: 'x', content: paxEntry('path', '../pax_escape.txt') },
+        { name: 'innocent.txt', content: 'pwn' },
+      ]),
+    ];
+    for (const [idx, buf] of maliciousArchives.entries()) {
+      const victimDir = path.join(HOME, `evil-extract-${idx}`);
+      assert.throws(() => tar.extract(buf, victimDir), /refusing/i);
+      assert(!fs.existsSync(victimDir), 'unsafe tar archive must leave zero partial files on disk');
+    }
+    const badPathArt = await failOf(['artifacts', agRow.id, '--path', '../../etc/passwd'], { env: v09Env });
+    assert(/unsafe --path/.test(badPathArt.stderr), badPathArt.stderr);
+
+    // SSE tool-step status lines on stderr + streamed delta image preservation
+    const sseToolImg = await cli(
+      [
+        'research',
+        'STREAM_AG SSE_TOOLS SSE_IMAGE build chart',
+        '-a',
+        'antigravity',
+        '--mcp',
+        'https://mcp.example.com/mcp',
+        '--yes',
+        '-w',
+      ],
+      { env: v09Env }
+    );
+    assert(sseToolImg.stdout.includes(AGENT_ANSWER), sseToolImg.stdout);
+    assert(!sseToolImg.stdout.includes('running code_execution'), 'tool chatter never leaks to stdout');
+    assert(
+      /running code_execution\.\.\./.test(sseToolImg.stderr) && /running mcp:mcp-example-com\.search\.\.\./.test(sseToolImg.stderr),
+      `expected live tool step status on stderr: ${sseToolImg.stderr}`
+    );
+    const imgRow = qget(v09Env.GEMCATCH_HOME, "SELECT images_json FROM tasks WHERE prompt = 'STREAM_AG SSE_TOOLS SSE_IMAGE build chart'");
+    assert(imgRow.images_json && JSON.parse(imgRow.images_json).length === 1, `expected saved SSE delta image: ${imgRow.images_json}`);
+
+    envFiles.set('env_evil', { rawTar: maliciousArchives[0] });
+    const edb = new Database(path.join(v09Env.GEMCATCH_HOME, 'tasks.db'));
+    edb.prepare('UPDATE tasks SET environment_id = ? WHERE id = ?').run('env_evil', agFu.id);
+    edb.close();
+    const evilCli = await failOf(['artifacts', agFu.id, '--out', path.join(HOME, 'evil-cli-dir')], { env: v09Env });
+    assert(/refusing path traversal/i.test(evilCli.stderr), evilCli.stderr);
+    assert(!fs.existsSync(path.join(HOME, 'evil-cli-dir')), 'CLI rejects traversal tar before writing anything');
+    ok('antigravity agent, --agent-model, --env chaining, artifacts download, and tar path-traversal protection verified');
+  }
+
   // ---- #3: the default SDK transport, exercised against a stubbed @google/genai.
   // Every test above forces GEMCATCH_FORCE_REST=1, so sdkInteractions() is
   // otherwise never covered. Inject a stub client and drive it directly. ----
@@ -3115,6 +3699,7 @@ async function submit(prompt, args, extra) {
     const geminiPath = require.resolve('./gemini');
     const sdkState = new Map();
     let sdkSeq = 0;
+    const sdkEnvCalls = [];
     class StubGenAI {
       constructor(cfg) {
         assert(cfg && cfg.apiKey, 'the SDK client must be built with an apiKey');
@@ -3135,10 +3720,41 @@ async function submit(prompt, args, extra) {
             const id = `sdk_${++sdkSeq}`;
             const prompt = typeof body.input === 'string' ? body.input : body.input ? body.input[0].text : '';
             sdkState.set(id, { polls: /SLOW/.test(prompt) ? 1 : 0, boom: /BOOM/.test(prompt), agent: body.agent, input: body.input, body });
+            if (body.stream === true) {
+              return (async function* () {
+                yield {
+                  event_type: 'interaction.created',
+                  event_id: 's1',
+                  interaction: { id, status: 'in_progress', ...(body.agent ? { agent: body.agent } : {}) },
+                };
+                yield {
+                  event_type: 'step.delta',
+                  event_id: 's2',
+                  index: 0,
+                  delta: { type: 'thought_summary', content: { type: 'text', text: 'SDK thinking' } },
+                };
+                if (/SDK_DROP/.test(prompt)) return;
+                yield {
+                  event_type: 'interaction.completed',
+                  event_id: 's3',
+                  interaction: { id, status: 'completed', output_text: 'SDK streamed final', usage: { total_tokens: 11 } },
+                };
+              })();
+            }
             return { id, status: 'in_progress' };
           },
-          get: async (id) => {
+          get: async (id, params) => {
             const s = sdkState.get(id);
+            if (params && params.stream === true) {
+              return (async function* () {
+                assert.strictEqual(params.last_event_id, 's2', 'SDK stream resume passes last_event_id');
+                yield {
+                  event_type: 'interaction.completed',
+                  event_id: 's4',
+                  interaction: { id, status: 'completed', output_text: 'SDK resumed final', usage: { total_tokens: 12 } },
+                };
+              })();
+            }
             if (s.boom) {
               // Mimic the SDK's real failure shape: a useless stub .message plus
               // Google's true payload as a JSON string on .body -- exactly what
@@ -3184,6 +3800,14 @@ async function submit(prompt, args, extra) {
             uri: `https://generativelanguage.googleapis.com/v1beta/${name}`,
             expirationTime: '2026-09-26T12:00:00Z',
           }),
+        };
+        this.environments = {
+          files: {
+            download: async ({ environment, path: p }) => {
+              sdkEnvCalls.push({ environment, path: p });
+              return new Uint8Array(Buffer.from(`sdk-file:${environment}:${p}`, 'utf8'));
+            },
+          },
         };
       }
     }
@@ -3270,6 +3894,23 @@ async function submit(prompt, args, extra) {
       { type: 'text', text: 'with a file' },
       { type: 'document', uri: sdkFile.uri, mime_type: 'text/csv' },
     ]);
+
+    // SDK streaming + premature drop reconnect with last_event_id + environments.files.download
+    const sdkThoughts = [];
+    const sStream = await sdk.submitStream('SDK stream normal', { model: 'gemini-4-hydrogen' }, {
+      onThought: (t) => sdkThoughts.push(t),
+    });
+    assert.strictEqual(sStream.text, 'SDK streamed final');
+    assert.strictEqual(sStream.lastEventId, 's3');
+    assert.deepStrictEqual(sdkThoughts, ['SDK thinking']);
+
+    const sDrop = await sdk.submitStream('SLOW SDK_DROP reconnect', { model: 'gemini-4-hydrogen' }, {});
+    assert.strictEqual(sDrop.text, 'SDK resumed final');
+    assert.strictEqual(sDrop.lastEventId, 's4');
+
+    const sdkDl = await sdk.downloadEnvironmentFiles('env_99', { path: 'out/a.txt' });
+    assert.strictEqual(sdkDl.buffer.toString('utf8'), 'sdk-file:environments/env_99:out/a.txt');
+    assert.deepStrictEqual(sdkEnvCalls, [{ environment: 'environments/env_99', path: 'out/a.txt' }]);
 
     // Restore: nothing after this should see the stub or the fake key.
     delete require.cache[geminiPath];
