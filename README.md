@@ -110,10 +110,13 @@ Useful flags:
 | `--agent-model <id>` | `research`, `batch`, `followup` | Override model on `--agent antigravity` (`gemini-4-hydrogen`, `gemini-4-carbon`, `gemini-4-argon`, `gemini-4-neon`, `gemini-3.8-flash`, `gemini-3.6-flash`, `gemini-3.5-flash-lite`). |
 | `--env <remote\|id>` | `research`, `batch`, `followup` | Sandbox environment for Antigravity runs (`remote`, an existing `environment_id`, or `none`). |
 | `--plan` | `research`, `batch` | Ask Deep Research for a [research plan](#see-the-plan-before-you-pay-for-the-run) first, to refine and approve. |
-| `--attach <path\|url>` | `research`, `batch` | Attach a PDF, Office doc, OpenDocument, CSV or image ([your own data](#research-over-your-own-data)). Repeatable. |
+| `--attach <path\|url>` | `research`, `batch` | Attach a PDF, Office doc, OpenDocument, CSV, image, audio, video, or YouTube URL ([your own data](#research-over-your-own-data)). Repeatable. |
 | `--pages <start-end>` | `research`, `batch` | Page or slide range for PDF, Word, and presentation attachments (e.g. `1-10`). |
 | `--sheet <index>` | `research`, `batch` | 1-indexed worksheet for `.xlsx`, `.xls`, and `.ods` attachments. |
 | `--cells <range>` | `research`, `batch` | A1 cell range for spreadsheet attachments (e.g. `A1:Z99`). |
+| `--clip <range>` | `research`, `batch` | Time range for video or audio attachments (e.g. `0s-60s`, `7:00-7:45`, `10.5s-`, `-30s`). |
+| `--fps <n>` | `research`, `batch` | Video frame sampling rate in `(0, 24]`. |
+| `--layers <csv>` | `research`, `batch` | Comma-separated video content layers (`frames`, `audio`, `transcript`). |
 | `--mcp <url>` | `research`, `batch` | Let the agent call a remote MCP server. Repeatable; `--mcp-header`, `--mcp-allow` and `--mcp-name` apply to the one before them. Needs `--agent`. |
 | `--file-search <store>` | `research`, `batch` | Let the agent search a File Search store. Repeatable. Needs `--agent`. |
 | `--no-web` | `research`, `batch` | Drop Google Search and URL Context, so the agent reads only what you gave it. Needs `--agent`. |
@@ -366,13 +369,19 @@ Task c10f8a21 submitted (continues 9a4b12f0).
 
 ## Research over your own data
 
-`--attach` and its slicing flags (`--pages`, `--sheet`, `--cells`) work on model runs and `--agent` runs alike. The source flags (`--mcp`, `--file-search`, `--no-web`) work on Deep Research and Antigravity (`--mcp-name` normalizes derived host names to lowercase `[a-z0-9_-]` on Antigravity), while `--visualize` and `--plan` are Deep Research features. On Antigravity, setting an `--env` automatically enables sandbox filesystem tools alongside built-in search and code execution.
+`--attach` and its slicing flags (`--pages`, `--sheet`, `--cells`, `--clip`, `--fps`, `--layers`) work on model runs, and image/document attachments work on Deep Research (inline images also work on Antigravity; audio, video, and YouTube URLs require a Gemini model via `-m`). The source flags (`--mcp`, `--file-search`, `--no-web`) work on Deep Research and Antigravity (`--mcp-name` normalizes derived host names to lowercase `[a-z0-9_-]` on Antigravity), while `--visualize` and `--plan` are Deep Research features. On Antigravity, setting an `--env` automatically enables sandbox filesystem tools alongside built-in search and code execution.
 
-### Files and slicing: `--attach`, `--pages`, `--sheet`, `--cells`
+### Files, media, and slicing: `--attach`, `--pages`, `--sheet`, `--cells`, `--clip`, `--fps`, `--layers`
 
 ```console
 $ gemcatch research "Summarize deck risks" --attach q4.pptx --pages 1-10 --thinking-level high
 Task 5c4e18b2 submitted. Run: gemcatch get 5c4e18b2 when ready.
+
+$ gemcatch research "Summarize key claims from this segment" \
+    --attach "https://www.youtube.com/watch?v=dQw4w9WgXcQ" \
+    --clip 7:00-7:45 --fps 2 --layers frames,transcript --dry-run
+Attachments: https://www.youtube.com/watch?v=dQw4w9WgXcQ (url, clip 420s-465s, fps 2, layers frames,transcript)
+Would submit to gemini-4-hydrogen: Summarize key claims from this segment. Nothing submitted (--dry-run).
 
 $ gemcatch research "Audit Q4 EBITDA formulas" --attach model.xlsx --sheet 2 --cells A1:H50 --dry-run
 Attachments: model.xlsx (inline, 12 KB, sheet 2, cells A1:H50)
@@ -387,9 +396,9 @@ Uploading customer-contracts-2026.pdf (40.0 MB) to the Files API...
 Task 7cf00c5b submitted. Run: gemcatch get 7cf00c5b when ready.
 ```
 
-Documents include PDF (`.pdf`), CSV (`.csv`), Microsoft Word (`.docx`, `.doc`, `.dotx`), OpenDocument Text (`.odt`), PowerPoint (`.pptx`, `.ppt`), OpenDocument Presentation (`.odp`), Excel (`.xlsx`, `.xls`), and OpenDocument Spreadsheet (`.ods`). Images include PNG, JPEG, WebP, HEIC, HEIF, GIF, and BMP. Plain-text or markup types (`.txt`, `.md`, `.rtf`, `.html`, `.htm`, `.tsv`) are refused before submission with a hint to export as PDF or CSV.
+Documents include PDF (`.pdf`), CSV (`.csv`), Microsoft Word (`.docx`, `.doc`, `.dotx`), OpenDocument Text (`.odt`), PowerPoint (`.pptx`, `.ppt`), OpenDocument Presentation (`.odp`), Excel (`.xlsx`, `.xls`), and OpenDocument Spreadsheet (`.ods`). Images include PNG, JPEG, WebP, HEIC, HEIF, GIF, and BMP. Video formats include MP4 (`.mp4`), MPEG (`.mpeg`, `.mpg`), MOV (`.mov`), AVI (`.avi`), FLV (`.flv`), WebM (`.webm`), WMV (`.wmv`), and 3GPP (`.3gp`), plus public `https://` YouTube URLs (`youtube.com`, `www.youtube.com`, `m.youtube.com`, `youtu.be`). Audio formats include WAV (`.wav`), MP3 (`.mp3`), AIFF (`.aiff`), AAC (`.aac`), Ogg (`.ogg`, `.oga`), FLAC (`.flac`), M4A (`.m4a`), and Opus (`.opus`), as well as `audio/webm` and `audio/mpeg` over HTTPS. Plain-text or markup types (`.txt`, `.md`, `.rtf`, `.html`, `.htm`, `.tsv`) are refused before submission with a hint to export as PDF or CSV.
 
-For paginated files (`.pdf`, `.docx`, `.doc`, `.dotx`, `.odt`, `.pptx`, `.ppt`, `.odp`), `--pages <start-end>` (or a single `<page>`, `<start>-`, `-<end>`) sets `processing.page_options`. For spreadsheets (`.xlsx`, `.xls`, `.ods`), `--sheet <index>` (1-indexed) and `--cells <A1:Z99>` set `processing.spreadsheet_options`. When attaching multiple files in one command, place each slice flag after the `--attach` it applies to; incompatible combinations (such as `--cells` on a PDF or `--pages` on `.xlsx`) fail fast before upload or spend. `--attach` also takes an https URL, which is passed by reference (extensionless URLs get a HEAD request or one-byte GET for `Content-Type`, and signed query strings are masked as `***` everywhere outside the request).
+For paginated files (`.pdf`, `.docx`, `.doc`, `.dotx`, `.odt`, `.pptx`, `.ppt`, `.odp`), `--pages <start-end>` (or a single `<page>`, `<start>-`, `-<end>`) sets `processing.page_options`. For spreadsheets (`.xlsx`, `.xls`, `.ods`), `--sheet <index>` (1-indexed) and `--cells <A1:Z99>` set `processing.spreadsheet_options`. For video and audio attachments (including YouTube URLs), `--clip <range>` accepts `<start>-<end>`, `<start>-`, or `-<end>` using seconds (`30`, `10.5s`, `1200s`) or `mm:ss` / `hh:mm:ss` timestamps (`7:00-7:45`) and sets `processing.start_offset` / `end_offset`. For video attachments, `--fps <n>` sets `processing.fps` in `(0, 24]` and `--layers <csv>` sets `processing.content_layers` (`frames`, `audio`, `transcript`). When attaching multiple files (or multiple distinct clips from the same file) in one command, place each slice flag after the `--attach` it applies to; incompatible combinations (such as `--cells` on a PDF, `--fps` on audio, or `--attach` with unsupported media on `--agent antigravity` or `--agent deep-research`) fail fast before upload or spend. `--attach` also takes an https URL, which is passed by reference (extensionless URLs get a HEAD request or one-byte GET for `Content-Type`, YouTube URLs pass straight through without probing and keep their `v` query parameter visible, and signed query strings on other URLs are masked as `***` everywhere outside the request).
 
 Local files are sent inline, in the order given, as long as the request stays under the API's inline limit: 100 MB of base64, or 50 MB once a PDF is in it. The first file that doesn't fit, and every file after it, goes up through the Files API instead and is referenced by URI. Google keeps uploads for 48 hours. On a `--plan` run gemcatch prints when they expire, and a `refine` or `approve` after that gets a warning. A file given twice is sent once.
 
