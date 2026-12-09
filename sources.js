@@ -21,8 +21,8 @@ function isAntigravityAgent(agent) {
 }
 
 // Input types the Interactions API documents for these content blocks
-// (DocumentContent and ImageContent). Anything else is refused up front rather
-// than discovered as a 400 after the spend was confirmed.
+// (DocumentContent, ImageContent, VideoContent, and AudioContent). Anything
+// else is refused up front rather than discovered as a 400 after spend.
 const MIME_BY_EXT = Object.freeze({
   '.pdf': ['document', 'application/pdf'],
   '.csv': ['document', 'text/csv'],
@@ -67,6 +67,9 @@ const TYPE_BY_MIME = Object.freeze({
   ...Object.fromEntries(Object.values(MIME_BY_EXT).map(([type, mime]) => [mime, type])),
   'audio/webm': 'audio',
   'audio/mpeg': 'audio',
+  'audio/l16': 'audio',
+  'audio/alaw': 'audio',
+  'audio/mulaw': 'audio',
 });
 const VIDEO_MIMES = new Set(Object.entries(TYPE_BY_MIME).filter(([, t]) => t === 'video').map(([m]) => m));
 const AUDIO_MIMES = new Set(Object.entries(TYPE_BY_MIME).filter(([, t]) => t === 'audio').map(([m]) => m));
@@ -209,7 +212,7 @@ function isYouTubeUrl(url) {
   const host = url.hostname.toLowerCase();
   if (host === 'youtu.be') return url.pathname.length > 1;
   if (host === 'youtube.com' || host === 'www.youtube.com' || host === 'm.youtube.com') {
-    if (url.pathname === '/watch') return Boolean(url.searchParams.get('v'));
+    if (url.pathname.replace(/\/+$/, '') === '/watch') return Boolean(url.searchParams.get('v'));
     return url.pathname.length > 1;
   }
   return false;

@@ -15,7 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Expanded `--attach` to support Gemini API video formats (`.mp4`, `.mpeg`,
     `.mpg`, `.mov`, `.avi`, `.flv`, `.webm`, `.wmv`, `.3gp`) and audio formats
     (`.wav`, `.mp3`, `.aiff`, `.aac`, `.ogg`, `.oga`, `.flac`, `.m4a`, `.opus`),
-    plus HTTPS sniffing for `audio/webm` and `audio/mpeg`.
+    plus HTTPS sniffing for `audio/webm`, `audio/mpeg`, `audio/l16`,
+    `audio/alaw`, and `audio/mulaw`.
   - Recognized public `https://` YouTube URLs (`youtube.com`,
     `www.youtube.com`, `m.youtube.com`, `youtu.be`) without HTTP `HEAD`/`GET`
     sniffing, serializing `{ type: 'video', uri }` without `mime_type` and

@@ -3766,13 +3766,14 @@ async function submit(prompt, args, extra) {
       assert.strictEqual(planned[0].type, 'audio');
       assert.strictEqual(planned[0].mime_type, mime);
     }
-    assert.strictEqual(sources.TYPE_BY_MIME['audio/webm'], 'audio');
-    assert.strictEqual(sources.TYPE_BY_MIME['audio/mpeg'], 'audio');
+    for (const mime of ['audio/webm', 'audio/mpeg', 'audio/l16', 'audio/alaw', 'audio/mulaw']) {
+      assert.strictEqual(sources.TYPE_BY_MIME[mime], 'audio', `TYPE_BY_MIME recognizes ${mime}`);
+    }
     const sniffedAudioWebm = await sources.planAttachments(['https://example.com/voice'], headWith('audio/webm; codecs=opus'));
     assert.deepStrictEqual(sniffedAudioWebm, [{ source: 'https://example.com/voice', type: 'audio', mime_type: 'audio/webm', via: 'url' }]);
     const sniffedAudioMpeg = await sources.planAttachments(['https://example.com/podcast'], headWith('audio/mpeg'));
     assert.deepStrictEqual(sniffedAudioMpeg, [{ source: 'https://example.com/podcast', type: 'audio', mime_type: 'audio/mpeg', via: 'url' }]);
-    ok('all documented video and audio extensions plus sniffed audio/webm and audio/mpeg resolve cleanly');
+    ok('all documented video and audio extensions plus sniffed audio MIMEs resolve cleanly');
 
     // ---- YouTube URLs: planned without sniffUrl, materialized without mime_type, v preserved ----
     const noFetchAllowed = async () => {
@@ -3781,9 +3782,18 @@ async function submit(prompt, args, extra) {
     const ytUrls = [
       'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
       'https://youtube.com/shorts/abcDEF123',
+      'https://youtube.com/live/liveXYZ789',
       'https://youtu.be/dQw4w9WgXcQ',
       'https://m.youtube.com/watch?v=xyz98765432',
     ];
+    for (const nonYt of [
+      'https://notyoutube.com/watch?v=dQw4w9WgXcQ',
+      'https://www.youtube.com/',
+      'https://www.youtube.com/watch',
+      'http://www.youtube.com/watch?v=dQw4w9WgXcQ',
+    ]) {
+      assert.strictEqual(sources.isYouTubeUrl(new URL(nonYt)), false, `${nonYt} is not treated as a YouTube video URL`);
+    }
     const ytPlanned = await sources.planAttachments(ytUrls, noFetchAllowed);
     assert.deepStrictEqual(
       ytPlanned,
@@ -3840,6 +3850,15 @@ async function submit(prompt, args, extra) {
       fps: 0.5,
       content_layers: ['audio', 'transcript'],
     });
+    const ytDual = await sources.planAttachments(
+      [
+        { spec: ytDemo, clip: '0s-60s', layers: 'transcript' },
+        { spec: ytDemo, clip: '7:00-7:45', fps: '2' },
+        { spec: ytDemo, clip: '0s-60s', layers: 'transcript' },
+      ],
+      noFetchAllowed
+    );
+    assert.strictEqual(ytDual.length, 2, 'two distinct clips on the same YouTube URL stay separate while identical clips dedupe');
 
     // Submit with duplicate same-file distinct-clip attachments + audio clip + open-ended ranges
     await cli(
