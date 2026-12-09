@@ -233,12 +233,21 @@ const server = http.createServer((req, res) => {
           assert.strictEqual(input[0].type, 'text', 'the prompt comes first');
           assert.strictEqual(typeof input[0].text, 'string');
           for (const item of input.slice(1)) {
-            assert(item.type === 'document' || item.type === 'image', `attachment type: ${item.type}`);
-            assert.strictEqual(typeof item.mime_type, 'string', 'every attachment names its mime_type');
+            assert(['document', 'image', 'audio', 'video'].includes(item.type), `attachment type: ${item.type}`);
+            const isYt = item.type === 'video' && item.uri && /^https:\/\/(?:www\.|m\.)?youtube\.com\/|^https:\/\/youtu\.be\//i.test(item.uri);
+            if (isYt) {
+              assert.strictEqual(item.mime_type, undefined, 'YouTube URL block must omit mime_type');
+            } else {
+              assert.strictEqual(typeof item.mime_type, 'string', 'every non-YouTube attachment names its mime_type');
+            }
             assert(!!item.data !== !!item.uri, 'exactly one of data or uri');
             if (item.processing !== undefined) {
-              assert.strictEqual(item.type, 'document', 'processing applies only to document blocks');
+              assert(['document', 'video', 'audio'].includes(item.type), `processing does not apply to ${item.type}`);
               assert.strictEqual(item.processing.type, 'static', 'processing.type must be static');
+              if (item.type === 'audio') {
+                assert.strictEqual(item.processing.fps, undefined, 'audio processing must not include fps');
+                assert.strictEqual(item.processing.content_layers, undefined, 'audio processing must not include content_layers');
+              }
             }
             if (item.uri && item.uri.includes('/v1beta/files/')) {
               const f = uploads.get(item.uri.split('/v1beta/')[1]);
@@ -3692,6 +3701,295 @@ async function submit(prompt, args, extra) {
     ok('antigravity agent, --agent-model, --env chaining, artifacts download, and tar path-traversal protection verified');
   }
 
+  // ========================================================================
+  // Audio, video, YouTube URLs, static media slicing & agent guardrails
+  // ========================================================================
+  {
+    const sources = require('./sources');
+    const files = path.join(HOME, 'files');
+    fs.mkdirSync(files, { recursive: true });
+    const png = path.join(files, 'whiteboard.png');
+    if (!fs.existsSync(png)) fs.writeFileSync(png, Buffer.from(PNG_B64, 'base64'));
+    const smallPdf = path.join(files, 'tiny-slice.pdf');
+    if (!fs.existsSync(smallPdf)) fs.writeFileSync(smallPdf, '%PDF-1.4');
+    const b64 = (p) => fs.readFileSync(p).toString('base64');
+    const sized = (name, size) => {
+      const p = path.join(files, name);
+      fs.writeFileSync(p, '');
+      fs.truncateSync(p, size);
+      return p;
+    };
+    const headWith = (type, status) => async (u, init) => {
+      assert.strictEqual(init.method, 'HEAD');
+      return { ok: (status || 200) < 400, status: status || 200, headers: new Map([['content-type', type]]) };
+    };
+
+    // ---- Media MIME mappings + sniffed audio/webm and audio/mpeg ----
+    const expectedVideo = {
+      '.mp4': 'video/mp4',
+      '.mpeg': 'video/mpeg',
+      '.mpg': 'video/mpg',
+      '.mov': 'video/mov',
+      '.avi': 'video/avi',
+      '.flv': 'video/x-flv',
+      '.webm': 'video/webm',
+      '.wmv': 'video/wmv',
+      '.3gp': 'video/3gpp',
+    };
+    const expectedAudio = {
+      '.wav': 'audio/wav',
+      '.mp3': 'audio/mp3',
+      '.aiff': 'audio/aiff',
+      '.aac': 'audio/aac',
+      '.ogg': 'audio/ogg',
+      '.oga': 'audio/ogg',
+      '.flac': 'audio/flac',
+      '.m4a': 'audio/m4a',
+      '.opus': 'audio/opus',
+    };
+    const mediaFiles = {};
+    for (const [ext, mime] of Object.entries(expectedVideo)) {
+      const fp = path.join(files, `clip${ext}`);
+      fs.writeFileSync(fp, `fake-vid-${ext}`);
+      mediaFiles[ext] = fp;
+      assert.deepStrictEqual(sources.MIME_BY_EXT[ext], ['video', mime], `MIME_BY_EXT for ${ext}`);
+      const planned = await sources.planAttachments([fp]);
+      assert.strictEqual(planned[0].type, 'video');
+      assert.strictEqual(planned[0].mime_type, mime);
+    }
+    for (const [ext, mime] of Object.entries(expectedAudio)) {
+      const fp = path.join(files, `track${ext}`);
+      fs.writeFileSync(fp, `fake-aud-${ext}`);
+      mediaFiles[ext] = fp;
+      assert.deepStrictEqual(sources.MIME_BY_EXT[ext], ['audio', mime], `MIME_BY_EXT for ${ext}`);
+      const planned = await sources.planAttachments([fp]);
+      assert.strictEqual(planned[0].type, 'audio');
+      assert.strictEqual(planned[0].mime_type, mime);
+    }
+    for (const mime of ['audio/webm', 'audio/mpeg', 'audio/l16', 'audio/alaw', 'audio/mulaw']) {
+      assert.strictEqual(sources.TYPE_BY_MIME[mime], 'audio', `TYPE_BY_MIME recognizes ${mime}`);
+    }
+    const sniffedAudioWebm = await sources.planAttachments(['https://example.com/voice'], headWith('audio/webm; codecs=opus'));
+    assert.deepStrictEqual(sniffedAudioWebm, [{ source: 'https://example.com/voice', type: 'audio', mime_type: 'audio/webm', via: 'url' }]);
+    const sniffedAudioMpeg = await sources.planAttachments(['https://example.com/podcast'], headWith('audio/mpeg'));
+    assert.deepStrictEqual(sniffedAudioMpeg, [{ source: 'https://example.com/podcast', type: 'audio', mime_type: 'audio/mpeg', via: 'url' }]);
+    ok('all documented video and audio extensions plus sniffed audio MIMEs resolve cleanly');
+
+    // ---- YouTube URLs: planned without sniffUrl, materialized without mime_type, v preserved ----
+    const noFetchAllowed = async () => {
+      throw new Error('sniffUrl must never be called for YouTube URLs');
+    };
+    const ytUrls = [
+      'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+      'https://youtube.com/shorts/abcDEF123',
+      'https://youtube.com/live/liveXYZ789',
+      'https://youtu.be/dQw4w9WgXcQ',
+      'https://m.youtube.com/watch?v=xyz98765432',
+    ];
+    for (const nonYt of [
+      'https://notyoutube.com/watch?v=dQw4w9WgXcQ',
+      'https://www.youtube.com/',
+      'https://www.youtube.com/watch',
+      'http://www.youtube.com/watch?v=dQw4w9WgXcQ',
+    ]) {
+      assert.strictEqual(sources.isYouTubeUrl(new URL(nonYt)), false, `${nonYt} is not treated as a YouTube video URL`);
+    }
+    const ytPlanned = await sources.planAttachments(ytUrls, noFetchAllowed);
+    assert.deepStrictEqual(
+      ytPlanned,
+      ytUrls.map((u) => ({ source: u, type: 'video', via: 'url' }))
+    );
+    const ytMat = await sources.materialize(ytPlanned);
+    assert.deepStrictEqual(
+      ytMat.items,
+      ytUrls.map((u) => ({ type: 'video', uri: u }))
+    );
+    assert(ytMat.items.every((item) => !('mime_type' in item)), 'YouTube items omit mime_type');
+    assert.strictEqual(sources.shownUrl('https://www.youtube.com/watch?v=dQw4w9WgXcQ'), 'https://www.youtube.com/watch?v=dQw4w9WgXcQ');
+    assert.strictEqual(
+      sources.shownUrl('https://user:SEKRIT-PW@www.youtube.com/watch?v=dQw4w9WgXcQ&token=SEKRIT-TOK#frag'),
+      'https://***:***@www.youtube.com/watch?v=dQw4w9WgXcQ&***#***'
+    );
+    assert.strictEqual(sources.shownUrl('https://youtu.be/dQw4w9WgXcQ?si=SEKRIT-SHARE'), 'https://youtu.be/dQw4w9WgXcQ?***');
+    assert.strictEqual(
+      sources.redactText('Video dQw4w9WgXcQ at https://www.youtube.com/watch?v=dQw4w9WgXcQ&token=SEKRIT-TOK', [], [
+        'https://www.youtube.com/watch?v=dQw4w9WgXcQ&token=SEKRIT-TOK',
+      ]),
+      'Video dQw4w9WgXcQ at https://www.youtube.com/watch?v=dQw4w9WgXcQ&***',
+      'video id v is not scrubbed as a secret while extra query tokens are masked'
+    );
+    ok('YouTube URLs bypass sniffUrl, omit mime_type, and preserve v while masking credentials');
+
+    // ---- Static media slicing: time formats, fps, layers, dry-run, duplicate same-file clips ----
+    const avEnv = { GEMCATCH_HOME: path.join(HOME, 'av-slicing'), GEMCATCH_MODEL: '' };
+    const sampleVid = mediaFiles['.mp4'];
+    const sampleAud = mediaFiles['.mp3'];
+    const ytDemo = 'https://www.youtube.com/watch?v=dQw4w9WgXcQ';
+
+    const ytDry = await out(
+      ['research', 'Extract transcript', '--attach', ytDemo, '--clip', '7:00-7:45', '--fps', '2', '--layers', 'frames,transcript,frames', '--dry-run'],
+      { env: avEnv }
+    );
+    assert(
+      /Attachments: https:\/\/www\.youtube\.com\/watch\?v=dQw4w9WgXcQ \(url, clip 420s-465s, fps 2, layers frames,transcript\)/.test(ytDry),
+      ytDry
+    );
+
+    const ytDryJson = JSON.parse(
+      await out(
+        ['research', 'Extract transcript', '--attach', ytDemo, '--clip', '01:02:03-01:05:00', '--fps', '0.5', '--layers', 'audio,transcript', '--dry-run', '--json'],
+        { env: avEnv }
+      )
+    );
+    assert.strictEqual(ytDryJson.attachments[0].type, 'video');
+    assert.strictEqual(ytDryJson.attachments[0].mime_type, undefined);
+    assert.deepStrictEqual(ytDryJson.attachments[0].processing, {
+      type: 'static',
+      start_offset: '3723s',
+      end_offset: '3900s',
+      fps: 0.5,
+      content_layers: ['audio', 'transcript'],
+    });
+    const ytDual = await sources.planAttachments(
+      [
+        { spec: ytDemo, clip: '0s-60s', layers: 'transcript' },
+        { spec: ytDemo, clip: '7:00-7:45', fps: '2' },
+        { spec: ytDemo, clip: '0s-60s', layers: 'transcript' },
+      ],
+      noFetchAllowed
+    );
+    assert.strictEqual(ytDual.length, 2, 'two distinct clips on the same YouTube URL stay separate while identical clips dedupe');
+
+    // Submit with duplicate same-file distinct-clip attachments + audio clip + open-ended ranges
+    await cli(
+      [
+        'research', 'Compare two segments and audio',
+        '--attach', sampleVid, '--clip', '0s-60s', '--layers', 'transcript',
+        '--attach', sampleVid, '--clip', '10.5s-', '--fps', '24', '--layers', 'frames,audio',
+        '--attach', sampleVid, '--clip', '0s-60s', '--layers', 'transcript',
+        '--attach', sampleAud, '--clip', '-30',
+      ],
+      { env: avEnv }
+    );
+    const avSent = sentFor('Compare two segments and audio').json;
+    assert.strictEqual(avSent.input.length, 4, 'identical clip+slice dedupes while distinct clips on the same file stay separate');
+    assert.deepStrictEqual(avSent.input[1], {
+      type: 'video',
+      data: b64(sampleVid),
+      mime_type: 'video/mp4',
+      processing: { type: 'static', start_offset: '0s', end_offset: '60s', content_layers: ['transcript'] },
+    });
+    assert.deepStrictEqual(avSent.input[2], {
+      type: 'video',
+      data: b64(sampleVid),
+      mime_type: 'video/mp4',
+      processing: { type: 'static', start_offset: '10.5s', fps: 24, content_layers: ['frames', 'audio'] },
+    });
+    assert.deepStrictEqual(avSent.input[3], {
+      type: 'audio',
+      data: b64(sampleAud),
+      mime_type: 'audio/mp3',
+      processing: { type: 'static', end_offset: '30s' },
+    });
+
+    // YouTube submission over REST + batch with --clip
+    await cli(
+      ['research', 'Summarize YouTube clip', '--attach', ytDemo, '--clip', '7:00-7:45', '--layers', 'transcript'],
+      { env: avEnv }
+    );
+    const ytSent = sentFor('Summarize YouTube clip').json;
+    assert.deepStrictEqual(ytSent.input[1], {
+      type: 'video',
+      uri: ytDemo,
+      processing: { type: 'static', start_offset: '420s', end_offset: '465s', content_layers: ['transcript'] },
+    });
+    assert(!('mime_type' in ytSent.input[1]), 'YouTube REST payload omits mime_type');
+
+    await cli(
+      ['batch', '-', '--attach', sampleVid, '--clip', '1200s-1260s', '--fps', '1', '-t', 'avbatch'],
+      { env: avEnv, stdin: 'av batch one\nav batch two\n' }
+    );
+    for (const p of ['av batch one', 'av batch two']) {
+      const bSent = sentFor(p).json;
+      assert.deepStrictEqual(bSent.input[1].processing, {
+        type: 'static',
+        start_offset: '1200s',
+        end_offset: '1260s',
+        fps: 1,
+      });
+    }
+    ok('audio/video/YouTube static slicing, time parsing, dedupe, dry-run, and batch serialization verified');
+
+    // ---- Static media validation errors & bounds ----
+    const avBadEnv = { GEMCATCH_HOME: path.join(HOME, 'av-bad'), GEMCATCH_MODEL: '' };
+    const avErrs = [
+      [['--attach', sampleVid, '--fps', '0'], /--fps must be in \(0, 24\]/],
+      [['--attach', sampleVid, '--fps', '-1'], /--fps must be in \(0, 24\]/],
+      [['--attach', sampleVid, '--fps', '25'], /--fps must be in \(0, 24\]/],
+      [['--attach', sampleVid, '--fps', 'abc'], /--fps must be a finite number/],
+      [['--attach', sampleVid, '--clip', '30s-10s'], /must be > start time/],
+      [['--attach', sampleVid, '--clip', '30s-30s'], /must be > start time/],
+      [['--attach', sampleVid, '--clip', '-0s'], /end time must be positive/],
+      [['--attach', sampleVid, '--clip', '-10-20'], /--clip needs <start>-<end>/],
+      [['--attach', sampleVid, '--clip', '30s'], /--clip needs <start>-<end>/],
+      [['--attach', sampleVid, '--clip', '1:75-2:00'], /out-of-range minutes or seconds/],
+      [['--attach', sampleVid, '--layers', 'frames,unknown'], /unknown layer 'unknown'/],
+      [['--attach', sampleVid, '--layers', ' , '], /--layers needs one or more/],
+      [['--attach', sampleAud, '--fps', '2'], /--fps applies only to video attachments/],
+      [['--attach', sampleAud, '--layers', 'transcript'], /--layers applies only to video attachments/],
+      [['--attach', smallPdf, '--clip', '0s-10s'], /--clip applies only to video or audio attachments/],
+      [['--attach', smallPdf, '--layers', 'frames'], /--layers applies only to video attachments/],
+      [['--attach', png, '--clip', '0s-10s'], /--clip applies only to video or audio attachments/],
+      [['--attach', sampleVid, '--pages', '1-2'], /--pages applies only to PDF, Word, or presentation documents/],
+      [['--attach', ytDemo, '--pages', '1-2'], /--pages applies only to PDF, Word, or presentation documents, not 'video'/],
+      [['--clip', '0s-10s'], /--clip needs --attach/],
+      [['--fps', '2'], /--fps needs --attach/],
+      [['--layers', 'frames'], /--layers needs --attach/],
+      [['--clip', '0s-10s', '--attach', sampleVid, '--attach', sampleAud], /applies to the --attach before it/],
+      [['--attach', sampleVid, '--clip', '0s-10s', '--clip', '10s-20s'], /--clip is given twice/],
+    ];
+    for (const [args, re] of avErrs) {
+      const e = await failOf(['research', 'bad av', ...args], { env: avBadEnv });
+      assert(re.test(e.stderr), `${args.join(' ')}: ${e.stderr}`);
+    }
+    assert.strictEqual(taskCount(avBadEnv.GEMCATCH_HOME), 0, 'invalid media slices write zero rows');
+    ok('invalid clip/fps/layers bounds and incompatible media/document combinations fail cleanly');
+
+    // ---- Agent compatibility guardrails BEFORE spend confirmation or uploads ----
+    const guardEnv = { GEMCATCH_HOME: path.join(HOME, 'agent-guardrails') };
+    const bigPng = sized('huge-image.png', sources.INLINE_LIMIT);
+    const uploadsBeforeGuard = uploads.size;
+    const guardErrs = [
+      [['-a', 'antigravity', '--attach', smallPdf], /only supports inline base64 image attachments, not document/],
+      [['-a', 'antigravity', '--attach', sampleAud], /only supports inline base64 image attachments, not audio/],
+      [['-a', 'antigravity', '--attach', sampleVid], /only supports inline base64 image attachments, not video/],
+      [['-a', 'antigravity', '--attach', ytDemo], /only supports inline base64 image attachments, not video/],
+      [['-a', 'antigravity', '--attach', 'https://example.com/pic.png'], /only supports inline base64 image attachments, not image URL/],
+      [['-a', 'antigravity', '--attach', bigPng], /only supports inline base64 image attachments, not oversized image/],
+      [['-a', 'deep-research', '--attach', sampleAud], /does not support audio attachments.*-m gemini-4-hydrogen/],
+      [['-a', 'deep-research', '--attach', sampleVid], /does not support video attachments.*-m gemini-4-hydrogen/],
+      [['-a', 'deep-research', '--attach', ytDemo], /does not support video attachments.*-m gemini-4-hydrogen/],
+    ];
+    for (const [args, re] of guardErrs) {
+      // Omit --yes intentionally: rejection must happen BEFORE confirmSpend() non-TTY check and uploads.
+      const e = await failOf(['research', 'guarded run', ...args], { env: guardEnv });
+      assert(re.test(e.stderr), `${args.join(' ')}: ${e.stderr}`);
+      assert(!/stdin is not a TTY/.test(e.stderr), `must fail before spend guard: ${e.stderr}`);
+    }
+    assert.strictEqual(uploads.size, uploadsBeforeGuard, 'agent guardrail rejections upload nothing');
+    assert.strictEqual(taskCount(guardEnv.GEMCATCH_HOME), 0, 'agent guardrail rejections write zero rows');
+    // Inline image IS allowed on antigravity
+    const agImgDry = await out(['research', 'inspect screenshot', '-a', 'antigravity', '--attach', png, '--dry-run'], { env: guardEnv });
+    assert(/Attachments: .*inline/.test(agImgDry) && /antigravity-preview-09-2026/.test(agImgDry), agImgDry);
+    // Direct unit check on sources.resolve for sniffed HTTPS audio on deep-research
+    const sniffReject = await sources
+      .resolve({ attach: { files: [{ spec: 'https://example.com/audio-stream' }], leading: {} } }, 'deep-research-preview-04-2026', headWith('audio/mp3'))
+      .catch((e) => e);
+    assert(/does not support audio attachments/.test(sniffReject.message), sniffReject.message);
+    fs.rmSync(bigPng, { force: true });
+    ok('antigravity and deep-research attachment guardrails reject unsupported media before spend or upload');
+  }
+
   // ---- #3: the default SDK transport, exercised against a stubbed @google/genai.
   // Every test above forces GEMCATCH_FORCE_REST=1, so sdkInteractions() is
   // otherwise never covered. Inject a stub client and drive it directly. ----
@@ -3895,6 +4193,34 @@ async function submit(prompt, args, extra) {
       { type: 'text', text: 'with a file' },
       { type: 'document', uri: sdkFile.uri, mime_type: 'text/csv' },
     ]);
+
+    const sv = await sdk.submit('with sliced youtube video', {
+      model: 'gemini-4-hydrogen',
+      attachments: [
+        {
+          type: 'video',
+          uri: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+          processing: {
+            type: 'static',
+            start_offset: '60s',
+            end_offset: '120s',
+            fps: 2,
+            content_layers: ['frames', 'transcript'],
+          },
+        },
+      ],
+    });
+    assert.deepStrictEqual(sdkState.get(sv.interactionId).body.input[1], {
+      type: 'video',
+      uri: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+      processing: {
+        type: 'static',
+        start_offset: '60s',
+        end_offset: '120s',
+        fps: 2,
+        content_layers: ['frames', 'transcript'],
+      },
+    });
 
     // SDK streaming + premature drop reconnect with last_event_id + environments.files.download
     const sdkThoughts = [];

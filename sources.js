@@ -21,8 +21,8 @@ function isAntigravityAgent(agent) {
 }
 
 // Input types the Interactions API documents for these content blocks
-// (DocumentContent and ImageContent). Anything else is refused up front rather
-// than discovered as a 400 after the spend was confirmed.
+// (DocumentContent, ImageContent, VideoContent, and AudioContent). Anything
+// else is refused up front rather than discovered as a 400 after spend.
 const MIME_BY_EXT = Object.freeze({
   '.pdf': ['document', 'application/pdf'],
   '.csv': ['document', 'text/csv'],
@@ -44,10 +44,36 @@ const MIME_BY_EXT = Object.freeze({
   '.heif': ['image', 'image/heif'],
   '.gif': ['image', 'image/gif'],
   '.bmp': ['image', 'image/bmp'],
+  '.mp4': ['video', 'video/mp4'],
+  '.mpeg': ['video', 'video/mpeg'],
+  '.mpg': ['video', 'video/mpg'],
+  '.mov': ['video', 'video/mov'],
+  '.avi': ['video', 'video/avi'],
+  '.flv': ['video', 'video/x-flv'],
+  '.webm': ['video', 'video/webm'],
+  '.wmv': ['video', 'video/wmv'],
+  '.3gp': ['video', 'video/3gpp'],
+  '.wav': ['audio', 'audio/wav'],
+  '.mp3': ['audio', 'audio/mp3'],
+  '.aiff': ['audio', 'audio/aiff'],
+  '.aac': ['audio', 'audio/aac'],
+  '.ogg': ['audio', 'audio/ogg'],
+  '.oga': ['audio', 'audio/ogg'],
+  '.flac': ['audio', 'audio/flac'],
+  '.m4a': ['audio', 'audio/m4a'],
+  '.opus': ['audio', 'audio/opus'],
 });
-const TYPE_BY_MIME = Object.freeze(
-  Object.fromEntries(Object.values(MIME_BY_EXT).map(([type, mime]) => [mime, type]))
-);
+const TYPE_BY_MIME = Object.freeze({
+  ...Object.fromEntries(Object.values(MIME_BY_EXT).map(([type, mime]) => [mime, type])),
+  'audio/webm': 'audio',
+  'audio/mpeg': 'audio',
+  'audio/l16': 'audio',
+  'audio/alaw': 'audio',
+  'audio/mulaw': 'audio',
+});
+const VIDEO_MIMES = new Set(Object.entries(TYPE_BY_MIME).filter(([, t]) => t === 'video').map(([m]) => m));
+const AUDIO_MIMES = new Set(Object.entries(TYPE_BY_MIME).filter(([, t]) => t === 'audio').map(([m]) => m));
+const VALID_LAYERS = new Set(['frames', 'audio', 'transcript']);
 const PAGINATED_MIMES = new Set([
   'application/pdf',
   'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
@@ -181,16 +207,39 @@ function decoded(s) {
   }
 }
 
+function isYouTubeUrl(url) {
+  if (!url || url.protocol !== 'https:') return false;
+  const host = url.hostname.toLowerCase();
+  if (host === 'youtu.be') return url.pathname.length > 1;
+  if (host === 'youtube.com' || host === 'www.youtube.com' || host === 'm.youtube.com') {
+    if (url.pathname.replace(/\/+$/, '') === '/watch') return Boolean(url.searchParams.get('v'));
+    return url.pathname.length > 1;
+  }
+  return false;
+}
+
 // A URL with its user, password, query and fragment masked, for anything
-// printed or stored in a listing.
+// printed or stored in a listing. Public YouTube URLs preserve their `v` video
+// ID parameter so logs and records remain identifiable.
 function shownUrl(raw) {
   const url = urlOrNull(raw);
   if (!url) return String(raw).replace(/\/\/[^/]*@/, `//${MASK}@`).replace(/([?#]).*$/, `$1${MASK}`);
-  if (!url.username && !url.password && !url.search && !url.hash) return raw;
+  const youtube = isYouTubeUrl(url);
+  const v = youtube ? url.searchParams.get('v') : null;
+  const hasOtherParams = youtube && [...url.searchParams.keys()].some((k) => k !== 'v');
+  if (!url.username && !url.password && !url.hash && (!url.search || (youtube && v && !hasOtherParams))) {
+    return raw;
+  }
   const mark = 'GEMCATCHMASKED';
   if (url.username) url.username = mark;
   if (url.password) url.password = mark;
-  if (url.search) url.search = mark;
+  if (url.search) {
+    if (youtube && v) {
+      url.search = `?v=${encodeURIComponent(v)}${hasOtherParams ? `&${mark}` : ''}`;
+    } else {
+      url.search = mark;
+    }
+  }
   if (url.hash) url.hash = mark;
   return url.toString().split(mark).join(MASK);
 }
@@ -200,8 +249,16 @@ function urlSecrets(raw) {
   const url = urlOrNull(raw);
   if (!url) return [];
   // A fragment can carry key=value pairs too (#access_token=...).
-  const values = (s) => s.split('&').map((p) => p.slice(p.indexOf('=') + 1));
-  return [url.username, url.password, ...values(url.search.slice(1)), ...values(url.hash.slice(1))]
+  const skipV = isYouTubeUrl(url);
+  const values = (s, isSearch) =>
+    s.split('&').flatMap((p) => {
+      const eq = p.indexOf('=');
+      const key = eq >= 0 ? p.slice(0, eq) : '';
+      const val = p.slice(eq + 1);
+      if (isSearch && skipV && key === 'v') return [];
+      return [val];
+    });
+  return [url.username, url.password, ...values(url.search.slice(1), true), ...values(url.hash.slice(1), false)]
     .flatMap((p) => [p, decoded(p), decoded(p.replace(/\+/g, ' '))])
     .filter(Boolean);
 }
@@ -350,12 +407,20 @@ const URL_IN_TEXT = /(?:https?|ftp):\/\/[^\s"'<>\\]*[^\s"'<>\\.,;:!?)\]}*]/gi;
 // already masked, so any URL in the text naming the same resource is masked too.
 function redactText(text, tools, urls) {
   let s = String(text);
+  const known = (urls || []).map(urlOrNull).filter(Boolean);
+  const same = (u) =>
+    u &&
+    known.some(
+      (k) =>
+        k.host === u.host &&
+        k.pathname === u.pathname &&
+        (!isYouTubeUrl(k) || k.searchParams.get('v') === u.searchParams.get('v'))
+    );
+  if (known.length) s = s.replace(URL_IN_TEXT, (u) => (same(urlOrNull(u)) ? shownUrl(u) : u));
   for (const v of secrets(tools, urls)) {
     for (const form of new Set([v, JSON.stringify(v).slice(1, -1), encodeURIComponent(v)])) s = s.split(form).join(MASK);
   }
-  const known = (urls || []).map(urlOrNull).filter(Boolean);
-  const same = (u) => u && known.some((k) => k.host === u.host && k.pathname === u.pathname);
-  return known.length ? s.replace(URL_IN_TEXT, (u) => (same(urlOrNull(u)) ? shownUrl(u) : u)) : s;
+  return s;
 }
 
 // --- attachments ----------------------------------------------------------
@@ -364,14 +429,21 @@ const SLICE_FLAGS = [
   ['pages', '--pages'],
   ['sheet', '--sheet'],
   ['cells', '--cells'],
+  ['clip', '--clip'],
+  ['fps', '--fps'],
+  ['layers', '--layers'],
 ];
 
-// --pages/--sheet/--cells modify the --attach before them (or the sole --attach
-// when given anywhere on a single-file command). Errors are stored rather than
-// thrown from the parser so resolve() reports them cleanly.
+function emptySlices() {
+  return Object.fromEntries(SLICE_FLAGS.map(([k]) => [k, null]));
+}
+
+// --pages/--sheet/--cells/--clip/--fps/--layers modify the --attach before them
+// (or the sole --attach when given anywhere on a single-file command). Errors
+// are stored rather than thrown from the parser so resolve() reports them cleanly.
 function attachOptionParsers() {
   const files = [];
-  const leading = { pages: null, sheet: null, cells: null };
+  const leading = emptySlices();
   const state = { files, leading, error: null };
   const setSlice = (key, flag) => (value) => {
     const target = files[files.length - 1] || leading;
@@ -384,18 +456,21 @@ function attachOptionParsers() {
   };
   return {
     attach: (spec) => {
-      files.push({ spec, pages: null, sheet: null, cells: null });
+      files.push({ spec, ...emptySlices() });
       return state;
     },
     pages: setSlice('pages', '--pages'),
     sheet: setSlice('sheet', '--sheet'),
     cells: setSlice('cells', '--cells'),
+    clip: setSlice('clip', '--clip'),
+    fps: setSlice('fps', '--fps'),
+    layers: setSlice('layers', '--layers'),
   };
 }
 
-// All four attachment parsers return the shared state, as the MCP ones do.
+// All attachment parsers return the shared state, as the MCP ones do.
 function attachState(opts) {
-  return opts.attach || opts.pages || opts.sheet || opts.cells || null;
+  return opts.attach || opts.pages || opts.sheet || opts.cells || opts.clip || opts.fps || opts.layers || null;
 }
 
 // The --attach entries with their slices. A slice given before the only
@@ -464,18 +539,123 @@ function parseCells(raw) {
   return s;
 }
 
-function buildProcessing(entry, mime, sourceLabel) {
+function parseTimestamp(token, raw) {
+  const parts = token.split(':');
+  let secs;
+  if (parts.length === 1) {
+    const m = /^(\d+(?:\.\d+)?)s?$/i.exec(token);
+    if (!m) throw fail(`--clip needs <start>-<end>, <start>-, or -<end> using seconds or mm:ss/hh:mm:ss (got '${raw}')`);
+    secs = Number(m[1]);
+  } else if (parts.length === 2 || parts.length === 3) {
+    if (!parts.slice(0, -1).every((p) => /^\d+$/.test(p)) || !/^\d{2}(?:\.\d+)?$/.test(parts[parts.length - 1])) {
+      throw fail(`--clip needs <start>-<end>, <start>-, or -<end> using seconds or mm:ss/hh:mm:ss (got '${raw}')`);
+    }
+    if (parts.length === 3 && !/^\d{2}$/.test(parts[1])) {
+      throw fail(`--clip needs <start>-<end>, <start>-, or -<end> using seconds or mm:ss/hh:mm:ss (got '${raw}')`);
+    }
+    const nums = parts.map(Number);
+    if (nums[parts.length - 1] >= 60 || (parts.length === 3 && nums[1] >= 60)) {
+      throw fail(`--clip timestamp '${token}' has out-of-range minutes or seconds (got '${raw}')`);
+    }
+    secs = parts.length === 2 ? nums[0] * 60 + nums[1] : nums[0] * 3600 + nums[1] * 60 + nums[2];
+  } else {
+    throw fail(`--clip needs <start>-<end>, <start>-, or -<end> using seconds or mm:ss/hh:mm:ss (got '${raw}')`);
+  }
+  if (!Number.isFinite(secs) || secs < 0) {
+    throw fail(`--clip timestamps must be non-negative (got '${raw}')`);
+  }
+  return Number(secs.toFixed(6));
+}
+
+function parseClip(raw) {
+  const s = String(raw).trim();
+  const parts = s.split('-');
+  if (parts.length !== 2) {
+    throw fail(`--clip needs <start>-<end>, <start>-, or -<end> (got '${raw}')`);
+  }
+  const rawStart = parts[0].trim();
+  const rawEnd = parts[1].trim();
+  if (!rawStart && !rawEnd) {
+    throw fail(`--clip needs <start>-<end>, <start>-, or -<end> (got '${raw}')`);
+  }
+  const out = {};
+  let start;
+  let end;
+  if (rawStart) {
+    start = parseTimestamp(rawStart, raw);
+    out.start_offset = `${start}s`;
+  }
+  if (rawEnd) {
+    end = parseTimestamp(rawEnd, raw);
+    if (end <= 0) throw fail(`--clip end time must be positive (got '${raw}')`);
+    out.end_offset = `${end}s`;
+  }
+  if (start !== undefined && end !== undefined && end <= start) {
+    throw fail(`--clip end time (${end}s) must be > start time (${start}s)`);
+  }
+  return out;
+}
+
+function parseFps(raw) {
+  const s = String(raw).trim();
+  if (!/^[+-]?(?:\d+(?:\.\d+)?|\.\d+)$/.test(s)) {
+    throw fail(`--fps must be a finite number in (0, 24] (got '${raw}')`);
+  }
+  const n = Number(s);
+  if (!Number.isFinite(n) || n <= 0 || n > 24) {
+    throw fail(`--fps must be in (0, 24] (got '${raw}')`);
+  }
+  return n;
+}
+
+function parseLayers(raw) {
+  const parts = String(raw)
+    .split(',')
+    .map((p) => p.trim().toLowerCase())
+    .filter(Boolean);
+  if (!parts.length) {
+    throw fail('--layers needs one or more of: frames, audio, transcript');
+  }
+  const out = [];
+  const seen = new Set();
+  for (const layer of parts) {
+    if (!VALID_LAYERS.has(layer)) {
+      throw fail(`--layers unknown layer '${layer}' (choose from: frames, audio, transcript)`);
+    }
+    if (!seen.has(layer)) {
+      seen.add(layer);
+      out.push(layer);
+    }
+  }
+  return out;
+}
+
+function buildProcessing(entry, mime, sourceLabel, type) {
   const hasPages = entry.pages != null;
   const hasSheet = entry.sheet != null;
   const hasCells = entry.cells != null;
-  if (!hasPages && !hasSheet && !hasCells) return undefined;
-  const extLabel = path.extname(sourceLabel).toLowerCase() || mime;
+  const hasClip = entry.clip != null;
+  const hasFps = entry.fps != null;
+  const hasLayers = entry.layers != null;
+  if (!hasPages && !hasSheet && !hasCells && !hasClip && !hasFps && !hasLayers) return undefined;
+  const extLabel = path.extname(sourceLabel).toLowerCase() || mime || type;
+  const isVideo = type === 'video' || VIDEO_MIMES.has(mime);
+  const isAudio = type === 'audio' || AUDIO_MIMES.has(mime);
   if (hasPages && !PAGINATED_MIMES.has(mime)) {
     throw fail(`--pages applies only to PDF, Word, or presentation documents, not '${extLabel}'`);
   }
   if ((hasSheet || hasCells) && !SPREADSHEET_MIMES.has(mime)) {
     const flag = hasSheet ? '--sheet' : '--cells';
     throw fail(`${flag} applies only to spreadsheets (.xlsx, .xls, .ods), not '${extLabel}'`);
+  }
+  if (hasClip && !isVideo && !isAudio) {
+    throw fail(`--clip applies only to video or audio attachments, not '${extLabel}'`);
+  }
+  if (hasFps && !isVideo) {
+    throw fail(`--fps applies only to video attachments, not '${extLabel}'`);
+  }
+  if (hasLayers && !isVideo) {
+    throw fail(`--layers applies only to video attachments, not '${extLabel}'`);
   }
   const processing = { type: 'static' };
   if (hasPages) processing.page_options = parsePages(entry.pages);
@@ -484,6 +664,9 @@ function buildProcessing(entry, mime, sourceLabel) {
     if (hasSheet) processing.spreadsheet_options.sheet_index = parseSheet(entry.sheet);
     if (hasCells) processing.spreadsheet_options.visible_cells = parseCells(entry.cells);
   }
+  if (hasClip) Object.assign(processing, parseClip(entry.clip));
+  if (hasFps) processing.fps = parseFps(entry.fps);
+  if (hasLayers) processing.content_layers = parseLayers(entry.layers);
   return processing;
 }
 
@@ -539,16 +722,23 @@ async function planAttachments(specs, fetchImpl) {
     const isUrl = /^[a-z][a-z0-9+.-]*:\/\//i.test(spec);
     const resolved = isUrl ? spec : path.resolve(spec);
     const baseKey = !isUrl && process.platform === 'win32' ? resolved.toLowerCase() : resolved;
-    const sliceKey = `${entry.pages ?? ''}|${entry.sheet ?? ''}|${entry.cells ?? ''}`;
+    const sliceKey = SLICE_FLAGS.map(([k]) => entry[k] ?? '').join('|');
     const key = `${baseKey}|${sliceKey}`;
     if (seen.has(key)) continue;
     seen.add(key);
     if (/^https:\/\//i.test(spec)) {
       const url = urlOrNull(spec);
       if (!url) throw fail(`--attach ${shownUrl(spec)}: not a URL`);
-      const [type, mime] = typeFromExt(url.pathname) || (await sniffUrl(spec, fetchImpl));
-      const processing = buildProcessing(entry, mime, url.pathname);
-      files.push({ source: spec, type, mime_type: mime, via: 'url', ...(processing ? { processing } : {}) });
+      const youtube = isYouTubeUrl(url);
+      const [type, mime] = youtube ? ['video', undefined] : typeFromExt(url.pathname) || (await sniffUrl(spec, fetchImpl));
+      const processing = buildProcessing(entry, mime, url.pathname, type);
+      files.push({
+        source: spec,
+        type,
+        ...(mime ? { mime_type: mime } : {}),
+        via: 'url',
+        ...(processing ? { processing } : {}),
+      });
       continue;
     }
     if (isUrl) throw fail(`--attach ${shownUrl(spec)}: only local files and https URLs are supported`);
@@ -563,7 +753,7 @@ async function planAttachments(specs, fetchImpl) {
     const known = typeFromExt(spec);
     if (!known) throw unsupported(spec);
     const [type, mime] = known;
-    const processing = buildProcessing(entry, mime, spec);
+    const processing = buildProcessing(entry, mime, spec, type);
     if (st.size > UPLOAD_LIMIT) throw fail(`--attach ${spec}: ${size(st.size)} is over the Files API's 2 GB per-file limit`);
     const encoded = 4 * Math.ceil(st.size / 3);
     const isPdf = mime === 'application/pdf';
@@ -596,14 +786,15 @@ async function materialize(files, upload, onUpload) {
   const items = [];
   const record = [];
   for (const a of files) {
-    const rec = { source: a.via === 'url' ? shownUrl(a.source) : a.source, type: a.type, mime_type: a.mime_type, via: a.via };
+    const mimeField = a.mime_type ? { mime_type: a.mime_type } : {};
+    const rec = { source: a.via === 'url' ? shownUrl(a.source) : a.source, type: a.type, ...mimeField, via: a.via };
     if (a.bytes != null) rec.bytes = a.bytes;
     if (a.processing) rec.processing = a.processing;
     // The inline budget was worked out from the size at planning time.
     const changed = () => fail(`--attach ${a.source}: the file changed after it was checked; run again`);
     const slice = a.processing ? { processing: a.processing } : {};
     if (a.via === 'url') {
-      items.push({ type: a.type, uri: a.source, mime_type: a.mime_type, ...slice });
+      items.push({ type: a.type, uri: a.source, ...mimeField, ...slice });
     } else if (a.via === 'inline') {
       let buf;
       try {
@@ -666,6 +857,37 @@ function mcpWarnings(tools) {
   return warnings;
 }
 
+function validateAgentAttachments(files, agent) {
+  if (!agent || !files.length) return;
+  if (isAntigravityAgent(agent)) {
+    for (const f of files) {
+      const label = f.via === 'url' ? shownUrl(f.source) : f.source;
+      if (f.type !== 'image' || f.via !== 'inline') {
+        const reason =
+          f.type !== 'image'
+            ? `${f.type} ('${label}')`
+            : f.via === 'url'
+              ? `image URL ('${label}')`
+              : `oversized image ('${label}' exceeds the inline base64 limit)`;
+        throw fail(
+          `agent '${agent}' only supports inline base64 image attachments, not ${reason}; ` +
+            'run against a Gemini model with -m (e.g. -m gemini-4-hydrogen)'
+        );
+      }
+    }
+    return;
+  }
+  for (const f of files) {
+    if (f.type === 'audio' || f.type === 'video') {
+      const label = f.via === 'url' ? shownUrl(f.source) : f.source;
+      throw fail(
+        `agent '${agent}' does not support ${f.type} attachments ('${label}'); ` +
+          'run against a Gemini model with -m (e.g. -m gemini-4-hydrogen)'
+      );
+    }
+  }
+}
+
 // Validates the source flags against each other and returns what the request
 // needs: {tools, files, visualization, warnings}. Called before the spend guard,
 // so a bad flag costs nothing and writes nothing.
@@ -688,6 +910,7 @@ async function resolve(opts, agent, fetchImpl) {
   const tools = buildTools(st.servers, stores, opts.web, { strictLower: isAntigravityAgent(agent) });
   withEnv(tools);
   const files = await planAttachments(specs, fetchImpl);
+  validateAgentAttachments(files, agent);
   return { tools, files, visualization: opts.visualize ? 'auto' : undefined, warnings: mcpWarnings(tools) };
 }
 
@@ -720,6 +943,13 @@ function describeSlice(processing) {
   if (s) {
     if (s.sheet_index != null) parts.push(`sheet ${s.sheet_index}`);
     if (s.visible_cells != null) parts.push(`cells ${s.visible_cells}`);
+  }
+  if (processing.start_offset != null || processing.end_offset != null) {
+    parts.push(`clip ${processing.start_offset || ''}-${processing.end_offset || ''}`);
+  }
+  if (processing.fps != null) parts.push(`fps ${processing.fps}`);
+  if (processing.content_layers && processing.content_layers.length) {
+    parts.push(`layers ${processing.content_layers.join(',')}`);
   }
   return parts;
 }
@@ -758,6 +988,8 @@ module.exports = {
   PDF_INLINE_LIMIT,
   INLINE_HEADROOM,
   MIME_BY_EXT,
+  TYPE_BY_MIME,
+  isYouTubeUrl,
   mcpOptionParsers,
   attachOptionParsers,
   isAntigravityAgent,

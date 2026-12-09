@@ -336,19 +336,23 @@ function dbEnvId(envArg) {
 
 // --- sources --------------------------------------------------------------
 
-// --attach, --pages, --sheet and --cells (models and agents), plus --mcp*,
-// --file-search, --no-web and --visualize (agent-only). Each command gets its
-// own MCP and attachment parsers so positional modifiers share one list.
+// --attach, --pages, --sheet, --cells, --clip, --fps and --layers (models and
+// agents), plus --mcp*, --file-search, --no-web and --visualize (agent-only).
+// Each command gets its own MCP and attachment parsers so positional modifiers
+// share one list.
 function addSourceOptions(cmd) {
   const mcp = sources.mcpOptionParsers();
   const att = sources.attachOptionParsers();
   const collect = (v, list) => (list || []).concat(v);
   return cmd
     .optionsGroup('Attachments (models and agents):')
-    .option('--attach <path|url>', 'attach a PDF, Office doc, OpenDocument, CSV or image (repeatable)', att.attach)
+    .option('--attach <path|url>', 'attach a PDF, Office doc, OpenDocument, CSV, image, audio, video, or YouTube URL (repeatable)', att.attach)
     .option('--pages <start-end>', 'page range for PDF/Word/presentation attachments (e.g. 1-10)', att.pages)
     .option('--sheet <index>', '1-indexed worksheet for spreadsheet attachments (.xlsx, .xls, .ods)', att.sheet)
     .option('--cells <range>', 'A1 cell range for spreadsheet attachments (e.g. A1:Z99)', att.cells)
+    .option('--clip <range>', 'time range for video/audio attachments (e.g. 0s-60s, 7:00-7:45)', att.clip)
+    .option('--fps <n>', 'frame sampling rate in (0, 24] for video attachments', att.fps)
+    .option('--layers <csv>', 'content layers for video attachments (frames,audio,transcript)', att.layers)
     .optionsGroup('Agent sources & charts (needs --agent):')
     .option('--mcp <url>', 'let the agent call this remote MCP server (repeatable)', mcp.mcp)
     .option('--mcp-name <name>', 'name for the --mcp before it (default: its host)', mcp.name)
@@ -1160,7 +1164,7 @@ addSourceOptions(batch)
       if (skipped) {
         console.error(edim(`(skipped ${skipped} blank/comment line${skipped === 1 ? '' : 's'})`));
       }
-      if (prompts.length > 1) src.files = sources.uploadAll(src.files);
+      if (prompts.length > 1 && !gemini.isAntigravityAgent(agent)) src.files = sources.uploadAll(src.files);
       // Auto-tag so the batch is collectable as a unit; a user tag wins.
       const tag = opts.tag || `batch-${crypto.randomUUID().slice(0, 6)}`;
 

@@ -7,6 +7,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-09
+
+### Added
+
+- **Audio, video, and YouTube URL attachments (`sources.js`, `index.js`).**
+  - Expanded `--attach` to support Gemini API video formats (`.mp4`, `.mpeg`,
+    `.mpg`, `.mov`, `.avi`, `.flv`, `.webm`, `.wmv`, `.3gp`) and audio formats
+    (`.wav`, `.mp3`, `.aiff`, `.aac`, `.ogg`, `.oga`, `.flac`, `.m4a`, `.opus`),
+    plus HTTPS sniffing for `audio/webm`, `audio/mpeg`, `audio/l16`,
+    `audio/alaw`, and `audio/mulaw`.
+  - Recognized public `https://` YouTube URLs (`youtube.com`,
+    `www.youtube.com`, `m.youtube.com`, `youtu.be`) without HTTP `HEAD`/`GET`
+    sniffing, serializing `{ type: 'video', uri }` without `mime_type` and
+    preserving the `v` query parameter in `shownUrl()` and logs while masking
+    credentials and extra query tokens.
+- **Static media slicing (`--clip`, `--fps`, `--layers`).**
+  - Added `--clip <range>` (decimal seconds or `mm:ss` / `hh:mm:ss` in
+    `<start>-<end>`, `<start>-`, or `-<end>` form for video and audio),
+    `--fps <n>` (`(0, 24]` for video), and `--layers <csv>` (`frames`, `audio`,
+    `transcript`, deduped in order for video), emitting
+    `processing: { type: 'static', ... }` and supporting multiple distinct clips
+    from the same file or URL.
+- **Agent attachment guardrails before spend confirmation or upload.**
+  - `sources.resolve()` rejects non-inline or non-image attachments on
+    `antigravity-*` agents and rejects audio, video, and YouTube URLs on
+    non-antigravity `--agent` runs (such as Deep Research) with guidance to run
+    against a Gemini model via `-m`.
+
 ## [0.10.0] - 2026-12-09
 
 ### Added
