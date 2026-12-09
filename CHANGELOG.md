@@ -7,6 +7,56 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-09
+
+### Added
+
+- **Resumable Interactions SSE streaming (`submitStream` and `watchStream`).**
+  `gemcatch research -w` and `gemcatch watch <id>` now stream live thought
+  summaries, streamed delta images, and tool-step activity lines over SSE
+  (`stream: true`) to stderr so stdout stays clean for redirects, persist
+  `last_event_id` checkpoints in SQLite across events, and automatically check
+  authoritative status and reconnect via `last_event_id` if a stream closes
+  before completion (such as the server's 600s SSE connection cap). Both
+  `@google/genai` SDK streams and the raw `fetch` REST SSE parser are supported,
+  with automatic fallback to interval polling on `--no-stream`, `--json`, `-i`,
+  or non-SSE JSON responses.
+- **Antigravity managed agent (`--agent antigravity` ->
+  `antigravity-preview-09-2026`), sandbox chaining, and `gemcatch artifacts`.**
+  - Added `--agent-model <id>` (validated against `gemini-4-hydrogen`,
+    `gemini-4-carbon`, `gemini-4-argon`, `gemini-4-neon`, `gemini-3.8-flash`,
+    `gemini-3.6-flash`, and `gemini-3.5-flash-lite`) and `--env <remote|id>`
+    on `research`, `batch`, and Antigravity `followup` runs.
+  - Persisted returned `environment_id` and `agent_model` in SQLite, kept
+    spend guards honest about token billing and unbilled preview sandboxes,
+    normalized derived MCP server names to match Antigravity's
+    `^[a-z0-9_-]+$` requirement, and allowed standalone `--no-web` when
+    running inside an Antigravity sandbox.
+  - Chained `followup` on completed Antigravity tasks sends `agent`,
+    `previous_interaction_id`, and `environment` together instead of
+    downgrading to a plain model call.
+  - Added `gemcatch artifacts <id> [--path <dir>] [--recursive] [--out <dir>]`
+    calling `GET /v1beta/environments/{envId}/files` (`sdk.environments.files.download`
+    or REST `alt=media`), saving raw files or validating and extracting `.tar`
+    snapshots with pure-Node path-traversal, drive-prefix, and symlink
+    protection (never calling deprecated `/files/environment-{id}:download`).
+- **Late-2026 Frontier model validation.** `validateThinkingLevel()` now
+  allows `xhigh` only on `gemini-4-hydrogen` and `gemini-4-neon` while
+  enforcing `low|medium|high` on `gemini-4-carbon`, `gemini-4-argon`, and
+  `gemini-3.8-flash`, and rejects `minimal` on all Gemini 4 models and
+  `gemini-3.8-flash`.
+- Additive SQLite schema migration: nullable `last_event_id` (`TEXT`),
+  `environment_id` (`TEXT`), and `agent_model` (`TEXT`) columns. A 0.8.0
+  `tasks.db` upgrades in place.
+
+### Fixed
+
+- Extracted `raw.error.message` into task error storage and stderr when an
+  interaction ends via an SSE `interaction.error` event, scrubbing any MCP
+  header credentials and signed attachment URLs before output or storage.
+- Updated `README.md` `followup` example from `gemini-4-carbon --thinking-level xhigh`
+  to `gemini-4-neon --thinking-level xhigh` to match verified model specs.
+
 ## [0.8.0] - 2026-12-06
 
 ### Added
