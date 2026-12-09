@@ -7,11 +7,18 @@ const path = require('path');
 // What a run reads besides the prompt: agent tools (web search, remote MCP
 // servers, File Search stores) and attachments (which work on models and agents).
 
-// With no `tools` field the agent gets these three, and an explicit list is the
-// whole set, so they are listed back in once any source flag is given. Code
-// Execution stays under --no-web: it draws the charts and reads the CSVs.
+// With no `tools` field an agent gets these three defaults (plus sandbox
+// filesystem tools on Antigravity when `environment` is set), and an explicit
+// list overrides defaults, so built-ins are listed back in once any source flag
+// is given. Code Execution stays under --no-web: it draws charts, reads CSVs,
+// and runs sandbox commands.
 const WEB_TOOLS = Object.freeze([{ type: 'google_search' }, { type: 'url_context' }]);
 const CODE_TOOL = Object.freeze({ type: 'code_execution' });
+const MCP_NAME_RE = /^[a-z0-9_-]+$/;
+
+function isAntigravityAgent(agent) {
+  return /^antigravity(?:-|$)/i.test(String(agent || ''));
+}
 
 // Input types the Interactions API documents for these content blocks
 // (DocumentContent and ImageContent). Anything else is refused up front rather
@@ -218,18 +225,27 @@ function mcpTool(s, name) {
 
 // Explicit --mcp-name values are taken first, so a name derived from the host
 // steps around them (host-2, host-3) instead of colliding.
-function mcpNames(servers) {
+// Antigravity requires MCP server names matching ^[a-z0-9_-]+$; derived hosts
+// are normalized to that set when `strictLower` is true.
+function mcpNames(servers, opts) {
+  const strictLower = !!(opts && opts.strictLower);
   const taken = new Set();
   for (const s of servers) {
     if (!s.name) continue;
+    if (strictLower && !MCP_NAME_RE.test(s.name)) {
+      throw fail(`--mcp-name ${s.name} for antigravity must match ^[a-z0-9_-]+$`);
+    }
     if (taken.has(s.name)) throw fail(`--mcp-name ${s.name} is used twice`);
     taken.add(s.name);
   }
   return servers.map((s) => {
     const host = parseUrl(s).hostname;
     if (s.name) return s.name;
-    let name = host;
-    for (let n = 2; taken.has(name); n += 1) name = `${host}-${n}`;
+    const base = strictLower
+      ? host.toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '') || 'mcp'
+      : host;
+    let name = base;
+    for (let n = 2; taken.has(name); n += 1) name = `${base}-${n}`;
     taken.add(name);
     return name;
   });
@@ -275,9 +291,9 @@ function fileSearchName(store) {
 
 // The `tools` array for the request, or undefined when no source flag was given
 // so a plain agent run keeps sending no tools field at all.
-function buildTools(servers, stores, web) {
+function buildTools(servers, stores, web, opts) {
   if (!servers.length && !stores.length && web !== false) return undefined;
-  const names = mcpNames(servers);
+  const names = mcpNames(servers, opts);
   const tools = web === false ? [CODE_TOOL] : WEB_TOOLS.concat(CODE_TOOL);
   const out = tools.map((t) => ({ ...t })).concat(servers.map((s, i) => mcpTool(s, names[i])));
   if (stores.length) out.push({ type: 'file_search', file_search_store_names: stores.map(fileSearchName) });
@@ -656,17 +672,20 @@ function mcpWarnings(tools) {
 async function resolve(opts, agent, fetchImpl) {
   const flags = agentOnlyFlags(opts);
   if (flags.length && !agent) {
-    throw fail(`${flags[0]} needs --agent: tools and visualization are Deep Research agent features (try --agent deep-research)`);
+    throw fail(`${flags[0]} needs --agent (try --agent deep-research or --agent antigravity)`);
+  }
+  if (opts.visualize && isAntigravityAgent(agent)) {
+    throw fail('--visualize applies to Deep Research agents, not antigravity');
   }
   const specs = extractAttachSpecs(opts);
   if (!flags.length && !specs.length) return { tools: undefined, files: [], visualization: undefined, warnings: [] };
   const st = mcpState(opts) || { servers: [], orphan: null };
   if (st.orphan) throw fail(`${st.orphan} applies to the --mcp before it, and there is none`);
   const stores = opts.fileSearch || [];
-  if (opts.web === false && !st.servers.length && !stores.length && !specs.length) {
+  if (opts.web === false && !isAntigravityAgent(agent) && !st.servers.length && !stores.length && !specs.length) {
     throw fail('--no-web leaves the agent nothing to read: add --mcp, --file-search or --attach');
   }
-  const tools = buildTools(st.servers, stores, opts.web);
+  const tools = buildTools(st.servers, stores, opts.web, { strictLower: isAntigravityAgent(agent) });
   withEnv(tools);
   const files = await planAttachments(specs, fetchImpl);
   return { tools, files, visualization: opts.visualize ? 'auto' : undefined, warnings: mcpWarnings(tools) };
@@ -741,6 +760,7 @@ module.exports = {
   MIME_BY_EXT,
   mcpOptionParsers,
   attachOptionParsers,
+  isAntigravityAgent,
   buildTools,
   withEnv,
   planAttachments,

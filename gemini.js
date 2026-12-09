@@ -3,7 +3,7 @@
 const fs = require('fs');
 const path = require('path');
 const { isDone, isSuccess, isResumable } = require('./status');
-const { redactText } = require('./sources');
+const { isAntigravityAgent, redactText } = require('./sources');
 
 // Free of charge on the Gemini free tier; override per-call with --model.
 // gemini-4-hydrogen went GA on 2026-11-12 with 1M context, four thinking levels
@@ -11,14 +11,24 @@ const { redactText } = require('./sources');
 const DEFAULT_MODEL = process.env.GEMCATCH_MODEL || 'gemini-4-hydrogen';
 
 const THINKING_LEVELS = Object.freeze(['low', 'medium', 'high', 'xhigh', 'minimal']);
+// Verified agent_config.model values supported by antigravity-preview-09-2026.
+const ANTIGRAVITY_MODELS = Object.freeze([
+  'gemini-4-hydrogen',
+  'gemini-4-carbon',
+  'gemini-4-argon',
+  'gemini-4-neon',
+  'gemini-3.8-flash',
+  'gemini-3.6-flash',
+  'gemini-3.5-flash-lite',
+]);
 // Unified 1M-token context window ceiling for Long Decode. Values above
 // 65,536 trigger multi-hop generation on the server under background: true.
 const MAX_OUTPUT_TOKENS_LIMIT = 1048576;
 const LONG_DECODE_THRESHOLD = 65536;
 
-// `minimal` exists only on Gemini 3.x, and the thinking guide lists 3.8 Flash
-// as an exception. Thinking levels are a generation_config field, which agent
-// runs do not take.
+// `minimal` exists only on Gemini 3.x (except 3.8 Flash), while `xhigh` is
+// supported only on gemini-4-hydrogen and gemini-4-neon. Thinking levels are a
+// generation_config field, which agent runs do not take.
 function validateThinkingLevel(level, model, agent) {
   if (level === undefined || level === null) return undefined;
   const bad = (message) => Object.assign(new Error(message), { code: 'BAD_THINKING_LEVEL' });
@@ -27,10 +37,28 @@ function validateThinkingLevel(level, model, agent) {
     throw bad(`invalid --thinking-level '${level}' (choose from: low, medium, high, xhigh, or minimal on 3.x models)`);
   }
   const target = model || DEFAULT_MODEL;
-  if (level === 'minimal' && (!/^gemini-3([.-]|$)/i.test(target) || /^gemini-3\.8-flash/i.test(target))) {
+  if (level === 'minimal' && (!/^gemini-3([.-]|$)/i.test(target) || /^gemini-3\.8-flash(?:$|-)/i.test(target))) {
     throw bad(`--thinking-level minimal is not supported on ${target} (use low, medium, high, or xhigh)`);
   }
+  if (level === 'xhigh' && !/^gemini-4-(?:hydrogen|neon)(?:$|-)/i.test(target)) {
+    throw bad(
+      `--thinking-level xhigh is not supported on ${target} (use low, medium, or high; xhigh requires gemini-4-hydrogen or gemini-4-neon)`
+    );
+  }
   return level;
+}
+
+function validateAgentModel(agentModel, agent) {
+  if (agentModel === undefined || agentModel === null) return undefined;
+  const bad = (message) => Object.assign(new Error(message), { code: 'BAD_AGENT_MODEL' });
+  if (!agent) throw bad('--agent-model applies to --agent runs, not model runs (use -m/--model)');
+  if (!isAntigravityAgent(agent)) {
+    throw bad(`--agent-model applies to antigravity agents, not ${agent}`);
+  }
+  if (!ANTIGRAVITY_MODELS.includes(agentModel)) {
+    throw bad(`invalid --agent-model '${agentModel}' (choose from: ${ANTIGRAVITY_MODELS.join(', ')})`);
+  }
+  return agentModel;
 }
 
 function validateMaxOutputTokens(n, agent) {
@@ -66,6 +94,7 @@ function validateMaxOutputTokens(n, agent) {
 const AGENT_ALIASES = Object.freeze({
   'deep-research': 'deep-research-preview-04-2026',
   'deep-research-max': 'deep-research-max-preview-04-2026',
+  antigravity: 'antigravity-preview-09-2026',
 });
 
 // `agent_config.type` for the config block a collaborative-planning turn sends.
@@ -376,6 +405,7 @@ function shape(r, opts) {
     citations: citationsOf(r),
     usage: r.usage || null,
     continuationToken: r.continuation_token || null,
+    environmentId: r.environment_id || null,
     raw: r,
   };
 }
@@ -417,7 +447,19 @@ function sdkFiles() {
   return f && typeof f.upload === 'function' && typeof f.get === 'function' ? f : null;
 }
 
-async function restRequest(url, init) {
+function sdkEnvironments() {
+  const c = sdkClient();
+  const e = c && c.environments;
+  return e && e.files && typeof e.files.download === 'function' ? e : null;
+}
+
+function environmentResourceName(envId) {
+  const clean = String(envId || '').replace(/^\/+|\/+$/g, '');
+  if (!clean) throw Object.assign(new Error('environment_id is required'), { code: 'BAD_ENVIRONMENT' });
+  return clean.startsWith('environments/') ? clean : `environments/${clean}`;
+}
+
+async function fetchChecked(url, init) {
   let res;
   try {
     res = await fetch(url, init);
@@ -427,6 +469,21 @@ async function restRequest(url, init) {
     e.code = 'NETWORK';
     throw e;
   }
+  if (res.ok) return res;
+  const text = await res.text();
+  let body = null;
+  if (text) {
+    try {
+      body = JSON.parse(text);
+    } catch (_) {
+      /* surface raw HTTP status via apiError */
+    }
+  }
+  throw apiError(res.status, body, res.headers);
+}
+
+async function restRequest(url, init) {
+  const res = await fetchChecked(url, init);
   const text = await res.text();
   let body = null;
   if (text) {
@@ -435,15 +492,113 @@ async function restRequest(url, init) {
     } catch (_) {
       // A 200 that isn't JSON means something in the middle (proxy, captive
       // portal) answered for the API. Transient often enough to retry.
-      if (res.ok) {
-        const e = new Error(`the API returned a non-JSON response (HTTP ${res.status})`);
-        e.code = 'NETWORK';
-        throw e;
-      }
+      const e = new Error(`the API returned a non-JSON response (HTTP ${res.status})`);
+      e.code = 'NETWORK';
+      throw e;
     }
   }
-  if (!res.ok) throw apiError(res.status, body, res.headers);
   return { body: Array.isArray(body) ? body[0] : body, headers: res.headers };
+}
+
+async function restBinary(url, init) {
+  const res = await fetchChecked(url, init);
+  const buffer = Buffer.from(await res.arrayBuffer());
+  return { buffer, contentType: res.headers.get('content-type') || null };
+}
+
+async function* iterateSseResponse(res) {
+  if (!res.body || typeof res.body.getReader !== 'function') {
+    throw Object.assign(new Error('API response did not include a readable SSE body'), { code: 'NETWORK' });
+  }
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder('utf-8');
+  let buf = '';
+  let eventType = '';
+  let eventId;
+  let dataLines = [];
+
+  function flushEvent() {
+    if (!dataLines.length) {
+      eventType = '';
+      eventId = undefined;
+      return null;
+    }
+    const payload = dataLines.join('\n');
+    const type = eventType;
+    const id = eventId;
+    eventType = '';
+    dataLines = [];
+    eventId = undefined;
+    if (payload === '[DONE]') return null;
+    let obj;
+    try {
+      obj = JSON.parse(payload);
+    } catch (cause) {
+      throw Object.assign(new Error(`malformed SSE JSON frame: ${cause.message}`), { code: 'NETWORK' });
+    }
+    const ev = obj && typeof obj === 'object' ? { ...obj } : { data: obj };
+    if (!ev.event_type && type) ev.event_type = type;
+    if (!ev.event_id && id !== undefined) ev.event_id = id;
+    return ev;
+  }
+
+  function processLine(rawLine) {
+    const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
+    if (line === '') return flushEvent();
+    if (line.startsWith(':')) return null;
+    const sep = line.indexOf(':');
+    const field = sep === -1 ? line : line.slice(0, sep);
+    let value = sep === -1 ? '' : line.slice(sep + 1);
+    if (value.startsWith(' ')) value = value.slice(1);
+    if (field === 'event') eventType = value;
+    else if (field === 'id') eventId = value;
+    else if (field === 'data') dataLines.push(value);
+    return null;
+  }
+
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      buf += done ? decoder.decode() : decoder.decode(value, { stream: true });
+      let nl;
+      while ((nl = buf.indexOf('\n')) !== -1) {
+        const parsed = processLine(buf.slice(0, nl));
+        buf = buf.slice(nl + 1);
+        if (parsed) yield parsed;
+      }
+      if (done) {
+        if (buf.length) {
+          const parsed = processLine(buf);
+          if (parsed) yield parsed;
+        }
+        const trailing = flushEvent();
+        if (trailing) yield trailing;
+        break;
+      }
+    }
+  } finally {
+    if (typeof reader.releaseLock === 'function') reader.releaseLock();
+  }
+}
+
+async function openRestSse(url, init) {
+  const res = await fetchChecked(url, init);
+  const ctype = res.headers.get('content-type') || '';
+  if (!/text\/event-stream/i.test(ctype)) {
+    const text = await res.text();
+    let parsed = null;
+    if (text) {
+      try {
+        parsed = JSON.parse(text);
+      } catch (cause) {
+        throw Object.assign(new Error(`unexpected non-SSE response (${ctype || 'unknown content-type'}): ${cause.message}`), {
+          code: 'NETWORK',
+        });
+      }
+    }
+    return { _nonStreamJson: Array.isArray(parsed) ? parsed[0] : parsed };
+  }
+  return iterateSseResponse(res);
 }
 
 async function restJson(url, init) {
@@ -458,7 +613,17 @@ function restHeaders() {
 
 // --- operations -----------------------------------------------------------
 
-async function submit(prompt, opts) {
+function redactMsg(msg, tools, attachments) {
+  const urls = (attachments || []).map((a) => a.uri).filter(Boolean);
+  return redactText(msg, tools, urls);
+}
+
+function redactError(err, tools, attachments) {
+  err.message = redactMsg(err.message, tools, attachments);
+  return err;
+}
+
+function buildCreateBody(prompt, opts) {
   const o = opts || {};
   if (o.continuationToken && !o.previousInteractionId) {
     throw new Error('continuationToken requires previousInteractionId');
@@ -488,25 +653,45 @@ async function submit(prompt, opts) {
     if (hasThinking) body.generation_config.thinking_level = o.thinkingLevel;
     if (maxOutputTokens !== undefined) body.generation_config.max_output_tokens = maxOutputTokens;
   }
-  // collaborative_planning is an `agent_config` field, NOT a top-level one, and
-  // the docs send the whole block (type + thinking_summaries) with it. Sent only
-  // when a plan turn or visualization is involved -- agent_config is optional
-  // otherwise, so an ordinary run keeps making exactly the request it always
-  // made. Presence, not truthiness: `false` is the approval turn's real value
-  // and must reach the API.
-  if (o.collaborativePlanning !== undefined || o.visualization) {
-    body.agent_config = { type: AGENT_CONFIG_TYPE };
+  const agentModel = validateAgentModel(o.agentModel, o.agent);
+  if (isAntigravityAgent(o.agent)) {
     if (o.collaborativePlanning !== undefined) {
-      body.agent_config.thinking_summaries = 'auto';
-      body.agent_config.collaborative_planning = !!o.collaborativePlanning;
+      throw Object.assign(new Error('--plan applies to Deep Research agents, not antigravity'), { code: 'BAD_FLAG' });
     }
-    if (o.visualization) body.agent_config.visualization = o.visualization;
+    if (o.visualization) {
+      throw Object.assign(new Error('--visualize applies to Deep Research agents, not antigravity'), { code: 'BAD_FLAG' });
+    }
+    if (o.environment && o.environment !== 'none') body.environment = o.environment;
+    else if (o.environment === undefined && !o.continuationToken) body.environment = 'remote';
+    if (agentModel) body.agent_config = { type: 'antigravity', model: agentModel };
+  } else {
+    // collaborative_planning is an `agent_config` field, NOT a top-level one, and
+    // the docs send the whole block (type + thinking_summaries) with it. Sent only
+    // when a plan turn or visualization is involved -- agent_config is optional
+    // otherwise, so an ordinary run keeps making exactly the request it always
+    // made. Presence, not truthiness: `false` is the approval turn's real value
+    // and must reach the API.
+    if (o.collaborativePlanning !== undefined || o.visualization) {
+      body.agent_config = { type: AGENT_CONFIG_TYPE };
+      if (o.collaborativePlanning !== undefined) {
+        body.agent_config.thinking_summaries = 'auto';
+        body.agent_config.collaborative_planning = !!o.collaborativePlanning;
+      }
+      if (o.visualization) body.agent_config.visualization = o.visualization;
+    }
+    if (o.environment && o.environment !== 'none') body.environment = o.environment;
   }
   // Continues an earlier interaction server-side: the plan or partial decode is
   // already in that conversation, so this turn sends only what changed (plus
   // continuation_token when resuming a requires_continuation hop).
   if (o.previousInteractionId) body.previous_interaction_id = o.previousInteractionId;
   if (o.continuationToken) body.continuation_token = o.continuationToken;
+  return body;
+}
+
+async function submit(prompt, opts) {
+  const o = opts || {};
+  const body = buildCreateBody(prompt, o);
   let r;
   try {
     r = await call(() => {
@@ -517,11 +702,337 @@ async function submit(prompt, opts) {
     });
   } catch (err) {
     // A 400 can quote the request back; MCP header values are credentials.
-    const urls = (o.attachments || []).map((a) => a.uri).filter(Boolean);
-    err.message = redactText(err.message, o.tools, urls);
-    throw err;
+    throw redactError(err, o.tools, o.attachments);
   }
   return shape(r, { isAgent: !!o.agent });
+}
+
+const MAX_EMPTY_RECONNECTS = envNum('GEMCATCH_MAX_STREAM_RECONNECTS', 5);
+
+function assembleStreamInteraction(base, stepsByIndex, extras) {
+  const ordered = [...stepsByIndex.entries()]
+    .sort((a, b) => a[0] - b[0])
+    .map(([, step]) => {
+      const content = Array.isArray(step.content) ? [...step.content] : [];
+      if (step._chunks && step._chunks.length) {
+        content.unshift({ type: 'text', text: step._chunks.join('') });
+      }
+      const out = { ...step, content };
+      delete out._chunks;
+      if (!out.citations || !out.citations.length) delete out.citations;
+      return out;
+    });
+  const baseObj = base && typeof base === 'object' ? base : {};
+  let steps = Array.isArray(baseObj.steps) && baseObj.steps.length ? baseObj.steps : ordered;
+  // Preserve streamed delta images if interaction.completed carried summary steps without image blocks.
+  if (steps === baseObj.steps && ordered.length && !imagesOf({ steps }).length && imagesOf({ steps: ordered }).length) {
+    const streamedImages = imagesOf({ steps: ordered });
+    steps = steps.map((s, i) =>
+      i === steps.length - 1
+        ? { ...s, content: [...(Array.isArray(s.content) ? s.content : []), ...streamedImages.map((img) => ({ type: 'image', ...img }))] }
+        : s
+    );
+  }
+  return {
+    ...baseObj,
+    id: baseObj.id || extras.interactionId,
+    ...(extras.agent ? { agent: baseObj.agent || extras.agent } : {}),
+    ...(extras.environmentId && !baseObj.environment_id ? { environment_id: extras.environmentId } : {}),
+    ...(extras.continuationToken && !baseObj.continuation_token ? { continuation_token: extras.continuationToken } : {}),
+    ...(extras.usage && !baseObj.usage ? { usage: extras.usage } : {}),
+    ...(steps.length ? { steps } : {}),
+  };
+}
+
+function deltaThoughtText(delta) {
+  if (!delta || typeof delta !== 'object') return '';
+  if (delta.content && typeof delta.content.text === 'string') return delta.content.text;
+  if (typeof delta.thought === 'string') return delta.thought;
+  if (typeof delta.text === 'string') return delta.text;
+  if (typeof delta.summary === 'string') return delta.summary;
+  return '';
+}
+
+async function openResumeStream(interactionId, lastEventId) {
+  const api = sdkInteractions();
+  if (api) {
+    const params = { stream: true };
+    if (lastEventId) params.last_event_id = lastEventId;
+    return api.get(interactionId, params);
+  }
+  const qs = new URLSearchParams({ stream: 'true' });
+  if (lastEventId) qs.set('last_event_id', lastEventId);
+  return openRestSse(`${REST_BASE}/${encodeURIComponent(interactionId)}?${qs.toString()}`, {
+    method: 'GET',
+    headers: { 'x-goog-api-key': apiKey(), Accept: 'text/event-stream' },
+  });
+}
+
+async function consumeResumableStream({ body, interactionId, lastEventId, isAgent, agent, tools, attachments, hooks }) {
+  const h = hooks || {};
+  let currentId = interactionId || null;
+  let cursor = lastEventId || null;
+  let agentName = agent || null;
+  let agentFlag = Boolean(isAgent || agentName);
+  let environmentId = null;
+  let usage = null;
+  let continuationToken = null;
+  let latestStatus = null;
+  let createdNotified = Boolean(currentId);
+  let emptyPasses = 0;
+  const stepsByIndex = new Map();
+
+  for (;;) {
+    let sawEventInPass = false;
+    let streamError = null;
+    let terminalResult = null;
+
+    let stream;
+    try {
+      stream = await call(() => {
+        if (!currentId && body) {
+          const api = sdkInteractions();
+          const streamBody = { ...body, stream: true };
+          return api
+            ? api.create(streamBody)
+            : openRestSse(REST_BASE, {
+                method: 'POST',
+                headers: { ...restHeaders(), Accept: 'text/event-stream' },
+                body: JSON.stringify(streamBody),
+              });
+        }
+        return openResumeStream(currentId, cursor);
+      });
+    } catch (err) {
+      throw redactError(err, tools, attachments);
+    }
+
+    if (!stream || typeof stream[Symbol.asyncIterator] !== 'function') {
+      const obj = stream && stream._nonStreamJson ? stream._nonStreamJson : stream;
+      const shaped = shape(obj || {}, { isAgent: agentFlag });
+      if (shaped.interactionId) {
+        currentId = shaped.interactionId;
+        if (shaped.environmentId) environmentId = shaped.environmentId;
+        if (h.onCreated && !createdNotified) {
+          createdNotified = true;
+          h.onCreated({
+            interactionId: currentId,
+            status: shaped.status || 'in_progress',
+            environmentId,
+            lastEventId: cursor,
+          });
+        }
+      }
+      if (isDone(shaped.status)) return { ...shaped, lastEventId: cursor };
+      return { ...shaped, fallbackToPoll: true, lastEventId: cursor };
+    }
+
+    try {
+      for await (const ev of stream) {
+        if (!ev || typeof ev !== 'object') continue;
+        sawEventInPass = true;
+        if (ev.event_id) {
+          cursor = ev.event_id;
+          if (h.onEventId) h.onEventId(cursor);
+        }
+
+        const type = ev.event_type;
+        if (type === 'interaction.created') {
+          const inter = ev.interaction || {};
+          if (inter.id) currentId = inter.id;
+          if (inter.agent) {
+            agentName = inter.agent;
+            agentFlag = true;
+          }
+          if (inter.environment_id) environmentId = inter.environment_id;
+          latestStatus = inter.status || latestStatus || 'in_progress';
+          if (h.onCreated && currentId && !createdNotified) {
+            createdNotified = true;
+            h.onCreated({
+              interactionId: currentId,
+              status: latestStatus,
+              environmentId,
+              lastEventId: cursor,
+            });
+          }
+          if (isDone(latestStatus)) {
+            terminalResult = shape(
+              assembleStreamInteraction(inter, stepsByIndex, {
+                interactionId: currentId,
+                agent: agentName,
+                environmentId,
+                continuationToken,
+                usage,
+              }),
+              { isAgent: agentFlag }
+            );
+            break;
+          }
+        } else if (type === 'interaction.status_update') {
+          if (ev.interaction_id && !currentId) currentId = ev.interaction_id;
+          if (ev.continuation_token) continuationToken = ev.continuation_token;
+          if (ev.usage) usage = ev.usage;
+          if (ev.status) latestStatus = ev.status;
+          if (h.onStatus) {
+            h.onStatus(ev.status, {
+              interactionId: currentId,
+              continuationToken,
+              usage,
+              lastEventId: cursor,
+            });
+          }
+        } else if (type === 'step.start') {
+          const idx = typeof ev.index === 'number' ? ev.index : stepsByIndex.size;
+          const step = ev.step && typeof ev.step === 'object' ? { ...ev.step } : {};
+          const existing = stepsByIndex.get(idx) || { content: [], _chunks: [], citations: [] };
+          const content = Array.isArray(step.content) ? [...existing.content, ...step.content] : existing.content;
+          const citations = Array.isArray(step.citations) ? [...existing.citations, ...step.citations] : existing.citations;
+          stepsByIndex.set(idx, { ...existing, ...step, content, citations, _chunks: existing._chunks });
+          if (step.type === 'thought') {
+            const initText = collectText(step, []).join('').trim();
+            if (initText && h.onThought) h.onThought(initText, 'thought');
+          } else if (h.onStep) {
+            h.onStep(step, idx);
+          }
+        } else if (type === 'step.delta') {
+          const idx = typeof ev.index === 'number' ? ev.index : Math.max(0, stepsByIndex.size - 1);
+          const step = stepsByIndex.get(idx) || { type: 'model_output', content: [], _chunks: [], citations: [] };
+          stepsByIndex.set(idx, step);
+          const d = ev.delta || {};
+          if (d.type === 'thought' || d.type === 'thought_summary') {
+            const thoughtText = deltaThoughtText(d);
+            if (thoughtText && h.onThought) h.onThought(thoughtText, d.type);
+          } else if (d.type === 'text') {
+            const textChunk =
+              typeof d.text === 'string'
+                ? d.text
+                : d.content && typeof d.content.text === 'string'
+                  ? d.content.text
+                  : '';
+            if (textChunk) {
+              step._chunks.push(textChunk);
+              if (h.onText) h.onText(textChunk, idx);
+            }
+          } else if (d.type === 'image' && typeof d.data === 'string' && d.data) {
+            step.content.push({ type: 'image', data: d.data, mime_type: d.mime_type || 'image/png' });
+          }
+          if (Array.isArray(d.citations)) step.citations.push(...d.citations);
+          if (Array.isArray(ev.citations)) step.citations.push(...ev.citations);
+        } else if (type === 'step.stop') {
+          if (ev.usage) usage = ev.usage;
+          if (ev.step_usage && !usage) usage = ev.step_usage;
+        } else if (type === 'interaction.completed') {
+          const inter = ev.interaction || {};
+          if (inter.id) currentId = inter.id;
+          if (inter.environment_id) environmentId = inter.environment_id;
+          if (inter.usage) usage = inter.usage;
+          if (inter.continuation_token) continuationToken = inter.continuation_token;
+          const assembled = assembleStreamInteraction(
+            { ...inter, status: inter.status || 'completed' },
+            stepsByIndex,
+            { interactionId: currentId, agent: agentName, environmentId, continuationToken, usage }
+          );
+          terminalResult = shape(assembled, { isAgent: agentFlag });
+          break;
+        } else if (type === 'interaction.error' || type === 'error') {
+          const errNode =
+            ev.error && typeof ev.error === 'object'
+              ? { ...ev.error }
+              : { message: ev.message || (typeof ev.error === 'string' ? ev.error : 'Interaction stream error') };
+          if (errNode.message) errNode.message = redactMsg(errNode.message, tools, attachments);
+          const codeNum = Number(errNode.code);
+          const inter = ev.interaction || {};
+          const isExplicitInteractionFailure =
+            type === 'interaction.error' ||
+            isDone(inter.status) ||
+            (Number.isFinite(codeNum) && !retryableStatus(codeNum));
+          if (!currentId) {
+            throw redactError(apiError(Number.isFinite(codeNum) ? codeNum : 500, { error: errNode }), tools, attachments);
+          }
+          if (isExplicitInteractionFailure) {
+            const failedRaw = {
+              ...inter,
+              id: currentId,
+              status: inter.status || 'failed',
+              error: errNode,
+              ...(environmentId && !inter.environment_id ? { environment_id: environmentId } : {}),
+            };
+            terminalResult = shape(failedRaw, { isAgent: agentFlag });
+            break;
+          }
+          streamError = redactError(apiError(Number.isFinite(codeNum) ? codeNum : 503, { error: errNode }), tools, attachments);
+          break;
+        }
+      }
+    } catch (rawErr) {
+      const err = redactError(friendly(rawErr), tools, attachments);
+      if (!currentId) throw err;
+      if (err && typeof err.httpStatus === 'number' && !retryableStatus(err.httpStatus)) throw err;
+      streamError = err;
+    }
+
+    if (terminalResult) return { ...terminalResult, lastEventId: cursor };
+
+    if (!currentId) {
+      throw Object.assign(new Error('stream closed before an interaction id was returned'), { code: 'NETWORK' });
+    }
+
+    // Stream closed prematurely or hit a transient error: poll authoritative
+    // server state before deciding whether to finish or reconnect with last_event_id.
+    const polled = await poll(currentId, { isAgent: agentFlag });
+    if (polled.environmentId) environmentId = polled.environmentId;
+    if (isDone(polled.status)) {
+      const merged = polled.text || polled.images.length
+        ? polled
+        : shape(
+            assembleStreamInteraction(polled.raw, stepsByIndex, {
+              interactionId: currentId,
+              agent: agentName,
+              environmentId,
+              continuationToken: polled.continuationToken || continuationToken,
+              usage: polled.usage || usage,
+            }),
+            { isAgent: agentFlag }
+          );
+      return { ...merged, lastEventId: cursor };
+    }
+
+    emptyPasses = sawEventInPass ? 0 : emptyPasses + 1;
+    if (emptyPasses >= MAX_EMPTY_RECONNECTS) {
+      throw streamError || Object.assign(new Error('stream disconnected repeatedly without progress'), { code: 'NETWORK' });
+    }
+    if (h.onReconnect) {
+      h.onReconnect({ interactionId: currentId, lastEventId: cursor, status: polled.status });
+    }
+    if (!sawEventInPass) {
+      await sleep(backoffMs(emptyPasses - 1, streamError));
+    }
+  }
+}
+
+async function submitStream(prompt, opts, hooks) {
+  const o = opts || {};
+  const body = buildCreateBody(prompt, o);
+  return consumeResumableStream({
+    body,
+    isAgent: Boolean(o.agent),
+    agent: o.agent || null,
+    tools: o.tools,
+    attachments: o.attachments,
+    hooks,
+  });
+}
+
+async function watchStream(interactionId, opts, hooks) {
+  const o = opts || {};
+  return consumeResumableStream({
+    interactionId,
+    lastEventId: o.lastEventId || null,
+    isAgent: Boolean(o.isAgent),
+    agent: o.agent || null,
+    tools: o.tools,
+    hooks,
+  });
 }
 
 // Google's resumable upload, in its single-request form: start a session, then
@@ -621,13 +1132,44 @@ async function remove(interactionId) {
   return true;
 }
 
+// Download a single file or a .tar directory snapshot from a remote agent
+// sandbox via the non-deprecated Environment Files endpoint:
+// GET /v1beta/environments/{envId}/files[/{path}]?alt=media[&recursive=true].
+async function downloadEnvironmentFiles(envId, opts) {
+  const o = opts || {};
+  const envName = environmentResourceName(envId);
+  const cleanPath = String(o.path || '').replace(/^\/+|\/+$/g, '');
+  const recursive = Boolean(o.recursive);
+
+  return call(async () => {
+    const envs = sdkEnvironments();
+    // @google/genai hardcodes alt=media without forwarding `recursive`
+    // and requires a non-empty relative path; use REST when listing root or recursive.
+    if (envs && !recursive && cleanPath) {
+      const data = await envs.files.download({ environment: envName, path: cleanPath });
+      return { buffer: Buffer.isBuffer(data) ? data : Buffer.from(data), contentType: null };
+    }
+    const encodedPath = cleanPath
+      ? '/' + cleanPath.split('/').filter(Boolean).map(encodeURIComponent).join('/')
+      : '';
+    const qs = new URLSearchParams({ alt: 'media' });
+    if (recursive) qs.set('recursive', 'true');
+    return restBinary(`${API_ROOT}/${envName}/files${encodedPath}?${qs.toString()}`, {
+      method: 'GET',
+      headers: { 'x-goog-api-key': apiKey() },
+    });
+  });
+}
+
 module.exports = {
   DEFAULT_MODEL,
   THINKING_LEVELS,
+  ANTIGRAVITY_MODELS,
   MAX_OUTPUT_TOKENS_LIMIT,
   LONG_DECODE_THRESHOLD,
   validateThinkingLevel,
   validateMaxOutputTokens,
+  validateAgentModel,
   REST_BASE,
   RPM,
   MAX_RETRIES,
@@ -635,7 +1177,12 @@ module.exports = {
   AGENT_PRICE_BANDS,
   AGENT_CONFIG_TYPE,
   resolveAgent,
+  isAntigravityAgent,
+  environmentResourceName,
   submit,
+  submitStream,
+  watchStream,
+  downloadEnvironmentFiles,
   upload,
   poll,
   cancel,

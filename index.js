@@ -9,6 +9,7 @@ const { Command, Option } = require('commander');
 const store = require('./db');
 const gemini = require('./gemini');
 const sources = require('./sources');
+const tar = require('./tar');
 const { TERMINAL, RESUMABLE, ACTIVE, PENDING, isDone, isSuccess, isResumable } = require('./status');
 
 const DEFAULT_POLL_MS = Number(process.env.GEMCATCH_POLL_MS) || 10000;
@@ -176,16 +177,30 @@ const PLAN_NOTE = 'the docs price per task and do not price a planning turn sepa
 
 function bandText(agentId, count) {
   const band = gemini.AGENT_PRICE_BANDS[agentId];
-  if (!band) return 'no published price band for this agent';
-  const money = (n) => `$${(n * count).toFixed(2)}`;
-  return count > 1
-    ? `estimated ${money(band[0])}–${money(band[1])} total`
-    : `estimated ${money(band[0])}–${money(band[1])} for this task`;
+  if (band) {
+    const money = (n) => `$${(n * count).toFixed(2)}`;
+    return count > 1
+      ? `estimated ${money(band[0])}–${money(band[1])} total`
+      : `estimated ${money(band[0])}–${money(band[1])} for this task`;
+  }
+  if (gemini.isAntigravityAgent(agentId)) {
+    return 'token-billed at model rates (no per-task price band; remote sandbox unbilled during preview)';
+  }
+  return 'no published price band for this agent';
 }
 
-function spendLine(agentId, count, planning) {
-  const head = count > 1 ? `${count} prompts × ${agentId}` : `Agent ${agentId}`;
-  return `${head}${planning ? ' (planning turn)' : ''} — ${bandText(agentId, count)}`;
+function spendLine(agentId, count, planning, extra) {
+  const e = extra || {};
+  const isAg = gemini.isAntigravityAgent(agentId);
+  const metaParts = [];
+  if (isAg) {
+    metaParts.push(`model: ${e.agentModel || gemini.DEFAULT_MODEL}`);
+    if (e.env && e.env !== 'none') metaParts.push(`env: ${e.env}`);
+  }
+  const meta = metaParts.length ? ` (${metaParts.join(', ')})` : '';
+  const head = count > 1 ? `${count} prompts × ${agentId}${meta}` : `Agent ${agentId}${meta}`;
+  const sep = isAg ? ': ' : ' — ';
+  return `${head}${planning ? ' (planning turn)' : ''}${sep}${bandText(agentId, count)}`;
 }
 
 // The parenthetical after the band. `hedge` is the docs' "preview rates" caveat,
@@ -227,8 +242,8 @@ function estimatedSpend(agentRows) {
 
 // A --dry-run's lines: the sources it would have sent, then the band, the
 // honesty note and that nothing went, in the confirmation's order.
-function dryRunSpend(agentId, count, planning, src) {
-  const line = `${spendLine(agentId, count, planning)}${spendNote(planning, false)}. Nothing submitted (--dry-run).`;
+function dryRunSpend(agentId, count, planning, src, extra) {
+  const line = `${spendLine(agentId, count, planning, extra)}${spendNote(planning, false)}. Nothing submitted (--dry-run).`;
   return [...sources.describe(src), line].join('\n');
 }
 
@@ -246,9 +261,9 @@ function askYesNo(question) {
 // Returns only when the submission is confirmed; otherwise it exits (declined)
 // or throws (no way to ask). Runs BEFORE any row is written, so a declined or
 // refused submission leaves the tasks table untouched.
-async function confirmSpend(agentId, count, opts, planning, src) {
+async function confirmSpend(agentId, count, opts, planning, src, extra) {
   for (const line of sources.describe(src)) console.error(line);
-  console.error(`${spendLine(agentId, count, planning)}${spendNote(planning, true)}.`);
+  console.error(`${spendLine(agentId, count, planning, extra)}${spendNote(planning, true)}.`);
   if (opts.yes) return;
   // GEMCATCH_ASSUME_TTY lets the offline suite drive the interactive branch
   // through a pipe; real non-TTY callers (cron, CI, scripts) must say --yes.
@@ -280,6 +295,12 @@ function resolveAgentOpts(opts, cmd) {
           'and a model run has no plan turn.\n  Try: --agent deep-research --plan'
       );
     }
+    if (opts.agentModel) {
+      throw new Error('--agent-model applies to --agent runs, not model runs (use -m/--model)');
+    }
+    if (opts.env !== undefined) {
+      throw new Error('--env applies to --agent runs, not model runs');
+    }
     return null;
   }
   if (cmd.getOptionValueSource('model') === 'cli') {
@@ -288,7 +309,29 @@ function resolveAgentOpts(opts, cmd) {
         'instead of `model`, and the agent picks its own models. Drop one of the two.'
     );
   }
-  return gemini.resolveAgent(opts.agent);
+  const agent = gemini.resolveAgent(opts.agent);
+  gemini.validateAgentModel(opts.agentModel, agent);
+  if (opts.plan && gemini.isAntigravityAgent(agent)) {
+    throw new Error('--plan applies to Deep Research agents, not antigravity');
+  }
+  if (opts.env !== undefined) {
+    if (/^deep-research/i.test(agent)) {
+      throw new Error(`--env applies to antigravity agents, not ${agent}`);
+    }
+    if (!String(opts.env).trim()) {
+      throw new Error('--env requires a value (remote, an environment_id, or none)');
+    }
+  }
+  return agent;
+}
+
+function resolvedEnvArg(opts, agent) {
+  if (opts.env !== undefined) return String(opts.env).trim();
+  return gemini.isAntigravityAgent(agent) ? 'remote' : undefined;
+}
+
+function dbEnvId(envArg) {
+  return envArg && envArg !== 'remote' && envArg !== 'none' ? envArg : null;
 }
 
 // --- sources --------------------------------------------------------------
@@ -328,6 +371,18 @@ function addModelConfigOptions(cmd) {
       '--max-output-tokens <n>',
       `maximum output tokens (1..${gemini.MAX_OUTPUT_TOKENS_LIMIT}; > ${gemini.LONG_DECODE_THRESHOLD} enables multi-hop Long Decode)`
     );
+}
+
+function addAgentExecOptions(cmd) {
+  return cmd
+    .option('--agent-model <id>', `model for antigravity agent (${gemini.ANTIGRAVITY_MODELS.join(', ')})`)
+    .option('--env <remote|id>', "sandbox environment for agent runs ('remote', an environment_id, or 'none')");
+}
+
+function addWatchStreamOptions(cmd) {
+  return cmd
+    .option('--stream', 'stream live thought summaries over SSE when waiting (default)')
+    .option('--no-stream', 'use polling instead of SSE streaming when waiting');
 }
 
 function resolveModelConfig(opts, model, agent, cfgOpts) {
@@ -442,6 +497,7 @@ function planFooter(task) {
 function resultPayload(task, status, result, citations, images) {
   const p = { id: task.id, status, result, citations: citations || null };
   if (images && images.length) p.images = images;
+  if (task.environment_id) p.environment_id = task.environment_id;
   if (task.kind === 'plan') {
     p.kind = 'plan';
     p.approve = `gemcatch approve ${task.id}`;
@@ -726,7 +782,7 @@ async function continuePlan(plan, opts, turn) {
       previousInteractionId: plan.interaction_id,
       ...sourceArgs(src),
     });
-    store.setInteraction(id, r.interactionId, r.status);
+    store.setInteraction(id, r.interactionId, r.status, r.environmentId ? { environment_id: r.environmentId } : undefined);
     emit(
       opts.json,
       { id, interaction_id: r.interactionId, status: r.status, kind: turn.kind, parent_id: plan.id },
@@ -793,17 +849,26 @@ function persistOutcome(task, r, parentTask) {
       }
       if (r.continuationToken) extra.continuation_token = r.continuationToken;
       else if (isSuccess(r.status)) extra.continuation_token = null;
-    } else if (r.text) {
-      extra.error = r.text;
+    } else {
+      const failText = r.text || (r.raw && r.raw.error && r.raw.error.message) || '';
+      if (failText) extra.error = redactFor(task, failText);
     }
   }
   if (r.usage) extra.usage = JSON.stringify(r.usage);
+  if (r.environmentId) {
+    extra.environment_id = r.environmentId;
+    task.environment_id = r.environmentId;
+  }
+  if (r.lastEventId) extra.last_event_id = r.lastEventId;
   store.setStatus(task.id, r.status, extra);
   return r;
 }
 
 function recordSubmitResult(id, r, parentTask) {
-  store.setInteraction(id, r.interactionId, r.status);
+  store.setInteraction(id, r.interactionId, r.status, {
+    ...(r.environmentId ? { environment_id: r.environmentId } : {}),
+    ...(r.lastEventId ? { last_event_id: r.lastEventId } : {}),
+  });
   if (isDone(r.status) || r.continuationToken || r.usage) {
     persistOutcome(store.getTask(id), r, parentTask);
   }
@@ -878,14 +943,16 @@ const research = program
   .argument('[prompt]', 'what you want researched; "-" reads stdin')
   .option('-f, --file <path>', 'read the prompt from a file')
   .option('-m, --model <id>', 'model to use', gemini.DEFAULT_MODEL)
-  .option('-a, --agent <id>', 'submit to a research agent instead of a model (e.g. deep-research)')
-  .option('--plan', 'ask the agent for a research plan first, to refine and approve (needs --agent)')
+  .option('-a, --agent <id>', 'submit to a research agent instead of a model (e.g. deep-research, antigravity)')
+  .option('--plan', 'ask the agent for a research plan first, to refine and approve (needs --agent deep-research)')
   .option('-s, --system <text>', 'system instruction')
   .option('-t, --tag <tag>', 'label for filtering with `gemcatch list --tag`')
   .option('-w, --watch', 'wait for the result instead of exiting')
   .option('--yes', 'confirm the agent cost without asking (required when stdin is not a TTY)')
   .option('--dry-run', 'show what would be submitted (and what it would cost); submit nothing')
   .option('--json', 'machine-readable output');
+addAgentExecOptions(research);
+addWatchStreamOptions(research);
 addModelConfigOptions(research);
 addSourceOptions(research)
   .description('submit a background task and exit immediately')
@@ -893,6 +960,7 @@ addSourceOptions(research)
     let id;
     try {
       const agent = resolveAgentOpts(opts, cmd);
+      const envArg = resolvedEnvArg(opts, agent);
       const cfg = resolveModelConfig(opts, agent ? null : opts.model, agent);
       const src = await sources.resolve(opts, agent);
       for (const w of src.warnings) console.error(`Note: ${w}`);
@@ -907,14 +975,17 @@ addSourceOptions(research)
             dry_run: true,
             agent: agent || null,
             model: agent ? null : opts.model,
+            ...(opts.agentModel ? { agent_model: opts.agentModel } : {}),
+            ...(envArg ? { environment: envArg } : {}),
             ...modelConfigJson(cfg.thinkingLevel, cfg.maxOutputTokens),
             plan: !!opts.plan,
             prompt,
             ...sources.preview(src),
           },
           () => {
-            if (agent) console.log(dryRunSpend(agent, 1, opts.plan, src));
-            else {
+            if (agent) {
+              console.log(dryRunSpend(agent, 1, opts.plan, src, { agentModel: opts.agentModel, env: envArg }));
+            } else {
               for (const line of sources.describe(src)) console.log(line);
               const label = modelConfigLabel(cfg.thinkingLevel, cfg.maxOutputTokens);
               console.log(`Would submit to ${opts.model}${label}: ${snippet(prompt)}. Nothing submitted (--dry-run).`);
@@ -923,12 +994,14 @@ addSourceOptions(research)
         );
         return;
       }
-      if (agent) await confirmSpend(agent, 1, opts, opts.plan, src);
+      if (agent) await confirmSpend(agent, 1, opts, opts.plan, src, { agentModel: opts.agentModel, env: envArg });
       const attached = await attachFiles(src.files, opts.plan);
       id = store.createTask({
         prompt,
         model: agent ? null : opts.model,
         agent,
+        agentModel: opts.agentModel,
+        environmentId: dbEnvId(envArg),
         systemInstruction: opts.system,
         tag: opts.tag,
         kind: opts.plan ? 'plan' : 'task',
@@ -937,26 +1010,37 @@ addSourceOptions(research)
         maxOutputTokens: cfg.maxOutputTokens,
         ...sourceColumns(src, attached.record),
       });
-      const r = await gemini.submit(prompt, {
+      const submitOpts = {
         model: opts.model,
         agent,
+        agentModel: opts.agentModel,
+        environment: envArg,
         systemInstruction: opts.system,
         collaborativePlanning: planning,
         thinkingLevel: cfg.thinkingLevel,
         maxOutputTokens: cfg.maxOutputTokens,
         ...sourceArgs(src, attached.items),
-      });
-      recordSubmitResult(id, r);
+      };
       if (opts.watch) {
-        // Under --watch the submit line is progress, not the answer, so it
-        // goes to stderr -- `gemcatch research -w "..." > out.txt` then captures
-        // only the result.
-        if (!opts.json) console.error(edim(`${opts.plan ? 'Plan task' : 'Task'} ${id} submitted.`));
-        await watchTask(store.getTask(id), DEFAULT_POLL_MS, opts.json);
+        await submitWatched(id, prompt, submitOpts, {
+          json: opts.json,
+          stream: opts.stream,
+          submitMessage: `${opts.plan ? 'Plan task' : 'Task'} ${id} submitted.`,
+        });
         return;
       }
-      emit(opts.json, { id, interaction_id: r.interactionId, status: r.status, kind: opts.plan ? 'plan' : 'task' }, () =>
-        console.log(`${opts.plan ? 'Plan task' : 'Task'} ${id} submitted. Run: gemcatch get ${id} when ready.`)
+      const r = await gemini.submit(prompt, submitOpts);
+      recordSubmitResult(id, r);
+      emit(
+        opts.json,
+        {
+          id,
+          interaction_id: r.interactionId,
+          status: r.status,
+          kind: opts.plan ? 'plan' : 'task',
+          ...(r.environmentId ? { environment_id: r.environmentId } : {}),
+        },
+        () => console.log(`${opts.plan ? 'Plan task' : 'Task'} ${id} submitted. Run: gemcatch get ${id} when ready.`)
       );
     } catch (err) {
       markSubmitFailure(id, err);
@@ -1049,7 +1133,7 @@ const batch = program
   .argument('<file>', 'prompts file — one per line, or "-" to read stdin')
   .option('-m, --model <id>', 'model to use', gemini.DEFAULT_MODEL)
   .option('-a, --agent <id>', 'submit every prompt to a research agent instead of a model')
-  .option('--plan', 'ask the agent for a research plan per prompt, to refine and approve (needs --agent)')
+  .option('--plan', 'ask the agent for a research plan per prompt, to refine and approve (needs --agent deep-research)')
   .option('-s, --system <text>', 'system instruction')
   .option('-t, --tag <tag>', 'tag the whole batch (default: batch-<hex>)')
   .option('--separator <str>', 'split the file on this delimiter line for multi-line prompts')
@@ -1057,12 +1141,14 @@ const batch = program
   .option('--yes', 'confirm the agent cost without asking (required when stdin is not a TTY)')
   .option('--dry-run', 'parse and list what would be submitted; submit nothing')
   .option('--json', 'machine-readable output');
+addAgentExecOptions(batch);
 addModelConfigOptions(batch);
 addSourceOptions(batch)
   .description('submit many background tasks from a file, tagged as one batch')
   .action(async (file, opts, cmd) => {
     try {
       const agent = resolveAgentOpts(opts, cmd);
+      const envArg = resolvedEnvArg(opts, agent);
       const cfg = resolveModelConfig(opts, agent ? null : opts.model, agent);
       const src = await sources.resolve(opts, agent);
       for (const w of src.warnings) console.error(`Note: ${w}`);
@@ -1087,6 +1173,8 @@ addSourceOptions(batch)
           dry_run: true,
           agent: agent || null,
           ...(agent ? {} : { model: opts.model }),
+          ...(opts.agentModel ? { agent_model: opts.agentModel } : {}),
+          ...(envArg ? { environment: envArg } : {}),
           ...modelConfigJson(cfg.thinkingLevel, cfg.maxOutputTokens),
           plan: !!opts.plan,
           prompts,
@@ -1095,7 +1183,7 @@ addSourceOptions(batch)
         emit(opts.json, payload, () => {
           if (agent) {
             // The whole point of the guard: N × the per-task band, up front.
-            console.log(dryRunSpend(agent, prompts.length, opts.plan, src));
+            console.log(dryRunSpend(agent, prompts.length, opts.plan, src, { agentModel: opts.agentModel, env: envArg }));
           } else {
             for (const line of sources.describe(src)) console.log(line);
             const label = modelConfigLabel(cfg.thinkingLevel, cfg.maxOutputTokens);
@@ -1108,7 +1196,7 @@ addSourceOptions(batch)
 
       // An agent batch multiplies a per-task dollar band by the whole file, so
       // it is confirmed as one total before a single row is written.
-      if (agent) await confirmSpend(agent, prompts.length, opts, opts.plan, src);
+      if (agent) await confirmSpend(agent, prompts.length, opts, opts.plan, src, { agentModel: opts.agentModel, env: envArg });
       // Uploaded once (see uploadAll) and attached to every prompt in the file.
       const attached = await attachFiles(src.files, opts.plan);
 
@@ -1119,6 +1207,8 @@ addSourceOptions(batch)
           prompt,
           model: agent ? null : opts.model,
           agent,
+          agentModel: opts.agentModel,
+          environmentId: dbEnvId(envArg),
           systemInstruction: opts.system,
           tag,
           kind: opts.plan ? 'plan' : 'task',
@@ -1131,6 +1221,8 @@ addSourceOptions(batch)
           const r = await gemini.submit(prompt, {
             model: opts.model,
             agent,
+            agentModel: opts.agentModel,
+            environment: envArg,
             systemInstruction: opts.system,
             collaborativePlanning: planning,
             thinkingLevel: cfg.thinkingLevel,
@@ -1138,7 +1230,13 @@ addSourceOptions(batch)
             ...sourceArgs(src, attached.items),
           });
           recordSubmitResult(id, r);
-          return { id, interaction_id: r.interactionId, status: r.status, prompt };
+          return {
+            id,
+            interaction_id: r.interactionId,
+            status: r.status,
+            prompt,
+            ...(r.environmentId ? { environment_id: r.environmentId } : {}),
+          };
         } catch (err) {
           store.setStatus(id, 'failed', { error: err.message });
           return { id, interaction_id: null, status: 'failed', prompt, error: err.message };
@@ -1284,20 +1382,58 @@ program
 
 // --- followup -------------------------------------------------------------
 
-// Follow-up questions on completed Deep Research reports or model tasks run
-// with a model (not an agent) and chain via previous_interaction_id.
-addModelConfigOptions(
-  program
-    .command('followup')
-    .argument('<id>', 'completed task or report id')
-    .argument('<instruction>', 'follow-up question or instruction')
-    .option('-m, --model <id>', `model to use (default: parent model or ${gemini.DEFAULT_MODEL})`)
-    .option('-w, --watch', 'wait for the result instead of exiting')
-    .option('--dry-run', 'show what would be submitted; submit nothing')
-    .option('--json', 'machine-readable output')
+// Follow-up questions on Deep Research reports or plain model tasks switch to a
+// model and chain via previous_interaction_id. Completed Antigravity tasks stay
+// on `agent` and keep BOTH previous_interaction_id and `environment`.
+async function deliverFollowup(id, text, submitOpts, opts, cmd, parentId) {
+  if (opts.watch) {
+    if (cmd.getOptionValueSource('stream') === 'cli' && opts.stream) {
+      await submitWatched(id, text, submitOpts, {
+        json: opts.json,
+        stream: true,
+        submitMessage: `Task ${id} submitted (follows up ${parentId}).`,
+      });
+    } else {
+      const r = await gemini.submit(text, submitOpts);
+      recordSubmitResult(id, r);
+      if (!opts.json) console.error(edim(`Task ${id} submitted (follows up ${parentId}).`));
+      await watchTask(store.getTask(id), DEFAULT_POLL_MS, opts.json, { stream: opts.stream });
+    }
+    return;
+  }
+  const r = await gemini.submit(text, submitOpts);
+  recordSubmitResult(id, r);
+  emit(
+    opts.json,
+    {
+      id,
+      interaction_id: r.interactionId,
+      status: r.status,
+      kind: 'followup',
+      parent_id: parentId,
+      ...(r.environmentId ? { environment_id: r.environmentId } : {}),
+    },
+    () => console.log(`Task ${id} submitted (follows up ${parentId}). Run: gemcatch get ${id} when ready.`)
+  );
+}
+
+addWatchStreamOptions(
+  addAgentExecOptions(
+    addModelConfigOptions(
+      program
+        .command('followup')
+        .argument('<id>', 'completed task or report id')
+        .argument('<instruction>', 'follow-up question or instruction')
+        .option('-m, --model <id>', `model to use (default: parent model or ${gemini.DEFAULT_MODEL})`)
+        .option('-w, --watch', 'wait for the result instead of exiting')
+        .option('--yes', 'confirm cost without asking when following up an antigravity task')
+        .option('--dry-run', 'show what would be submitted; submit nothing')
+        .option('--json', 'machine-readable output')
+    )
+  )
 )
-  .description('ask a follow-up question on a completed task or report using a model')
-  .action(async (idArg, instruction, opts) => {
+  .description('ask a follow-up question on a completed task, report, or antigravity sandbox')
+  .action(async (idArg, instruction, opts, cmd) => {
     let id;
     let parent;
     try {
@@ -1306,6 +1442,70 @@ addModelConfigOptions(
         throw new Error('provide an instruction, e.g. gemcatch followup 8f3a1c04 "focus only on EMEA margins"');
       }
       parent = needFollowupTarget(idArg);
+      const isAg = gemini.isAntigravityAgent(parent.agent);
+      if (isAg) {
+        if (cmd.getOptionValueSource('model') === 'cli') {
+          throw new Error('--model cannot follow up an antigravity task; use --agent-model to change its model');
+        }
+        gemini.validateAgentModel(opts.agentModel, parent.agent);
+        if (opts.env !== undefined && !String(opts.env).trim()) {
+          throw new Error('--env requires a value (remote, an environment_id, or none)');
+        }
+        const agentModel = opts.agentModel || parent.agent_model || undefined;
+        const envArg = opts.env !== undefined ? String(opts.env).trim() : parent.environment_id || 'remote';
+        resolveModelConfig(opts, null, parent.agent);
+        const src = storedSources(parent);
+        if (opts.dryRun) {
+          emit(
+            opts.json,
+            {
+              dry_run: true,
+              agent: parent.agent,
+              ...(agentModel ? { agent_model: agentModel } : {}),
+              ...(envArg ? { environment: envArg } : {}),
+              kind: 'followup',
+              parent_id: parent.id,
+              previous_interaction_id: parent.interaction_id,
+              input: text,
+              ...sources.preview(src),
+            },
+            () => console.log(dryRunSpend(parent.agent, 1, false, src, { agentModel, env: envArg }))
+          );
+          return;
+        }
+        warnExpiredUploads(parent);
+        await confirmSpend(parent.agent, 1, opts, false, src, { agentModel, env: envArg });
+        id = store.createTask({
+          prompt: text,
+          agent: parent.agent,
+          agentModel,
+          environmentId: dbEnvId(envArg),
+          tag: parent.tag,
+          kind: 'followup',
+          parentId: parent.id,
+          previousInteractionId: parent.interaction_id,
+          ...sourceColumns(src),
+        });
+        await deliverFollowup(
+          id,
+          text,
+          {
+            agent: parent.agent,
+            agentModel,
+            environment: envArg,
+            previousInteractionId: parent.interaction_id,
+            ...sourceArgs(src),
+          },
+          opts,
+          cmd,
+          parent.id
+        );
+        return;
+      }
+
+      if (opts.agentModel || opts.env !== undefined) {
+        throw new Error('--agent-model and --env apply only when following up an antigravity task');
+      }
       const model = opts.model || parent.model || gemini.DEFAULT_MODEL;
       const cfg = resolveModelConfig(opts, model, null);
       if (opts.dryRun) {
@@ -1340,22 +1540,18 @@ addModelConfigOptions(
         thinkingLevel: cfg.thinkingLevel,
         maxOutputTokens: cfg.maxOutputTokens,
       });
-      const r = await gemini.submit(text, {
-        model,
-        previousInteractionId: parent.interaction_id,
-        thinkingLevel: cfg.thinkingLevel,
-        maxOutputTokens: cfg.maxOutputTokens,
-      });
-      recordSubmitResult(id, r);
-      if (opts.watch) {
-        if (!opts.json) console.error(edim(`Task ${id} submitted (follows up ${parent.id}).`));
-        await watchTask(store.getTask(id), DEFAULT_POLL_MS, opts.json);
-        return;
-      }
-      emit(
-        opts.json,
-        { id, interaction_id: r.interactionId, status: r.status, kind: 'followup', parent_id: parent.id },
-        () => console.log(`Task ${id} submitted (follows up ${parent.id}). Run: gemcatch get ${id} when ready.`)
+      await deliverFollowup(
+        id,
+        text,
+        {
+          model,
+          previousInteractionId: parent.interaction_id,
+          thinkingLevel: cfg.thinkingLevel,
+          maxOutputTokens: cfg.maxOutputTokens,
+        },
+        opts,
+        cmd,
+        parent.id
       );
     } catch (err) {
       markSubmitFailure(id, err);
@@ -1409,12 +1605,19 @@ async function submitContinuation(target, opts) {
       return null;
     }
     warnExpiredUploads(target);
-    if (target.agent) await confirmSpend(target.agent, 1, opts, false, src);
+    if (target.agent) {
+      await confirmSpend(target.agent, 1, opts, false, src, {
+        agentModel: target.agent_model,
+        env: target.environment_id,
+      });
+    }
     const rootPrompt = chainRoot(target).prompt;
     id = store.createTask({
       prompt: rootPrompt,
       model: target.agent ? null : model,
       agent: target.agent,
+      agentModel: target.agent_model || null,
+      environmentId: target.environment_id || null,
       systemInstruction: target.system_instruction,
       tag: target.tag,
       kind: 'continuation',
@@ -1427,6 +1630,8 @@ async function submitContinuation(target, opts) {
     const r = await gemini.submit(rootPrompt, {
       model: target.agent ? undefined : model,
       agent: target.agent,
+      agentModel: target.agent_model || undefined,
+      environment: target.environment_id || undefined,
       systemInstruction: target.system_instruction,
       previousInteractionId: target.interaction_id,
       continuationToken: target.continuation_token,
@@ -1442,15 +1647,17 @@ async function submitContinuation(target, opts) {
   }
 }
 
-addModelConfigOptions(
-  program
-    .command('continue')
-    .argument('<id>', 'paused task id (requires_continuation)')
-    .option('-m, --model <id>', `model to use (default: parent model or ${gemini.DEFAULT_MODEL})`)
-    .option('-w, --watch', 'wait for completion, auto-continuing additional hops if needed')
-    .option('--yes', 'confirm agent cost without asking when continuing an agent run')
-    .option('--dry-run', 'show what would be submitted; submit nothing')
-    .option('--json', 'machine-readable output')
+addWatchStreamOptions(
+  addModelConfigOptions(
+    program
+      .command('continue')
+      .argument('<id>', 'paused task id (requires_continuation)')
+      .option('-m, --model <id>', `model to use (default: parent model or ${gemini.DEFAULT_MODEL})`)
+      .option('-w, --watch', 'wait for completion, auto-continuing additional hops if needed')
+      .option('--yes', 'confirm agent cost without asking when continuing an agent run')
+      .option('--dry-run', 'show what would be submitted; submit nothing')
+      .option('--json', 'machine-readable output')
+  )
 )
   .description('resume a paused Long Decode task using previous_interaction_id and continuation_token')
   .action(async (idArg, opts) => {
@@ -1467,6 +1674,7 @@ addModelConfigOptions(
           thinkingLevel: opts.thinkingLevel,
           maxOutputTokens: opts.maxOutputTokens,
           yes: opts.yes,
+          stream: opts.stream,
         });
         return;
       }
@@ -1522,6 +1730,7 @@ function sourcesUsed(t) {
   if (tools.length && !tools.some((x) => x && x.type === 'google_search')) words.push('no-web');
   if (files.length) words.push(files.length > 1 ? `${files.length} files` : 'file');
   if (t.visualization) words.push('charts');
+  if (t.environment_id) words.push('env');
   return words.join(',');
 }
 
@@ -1722,7 +1931,7 @@ program
         imagesJson: images.length ? JSON.stringify(images) : null,
       });
       const r = await gemini.submit(prompt, { model: opts.model, systemInstruction: opts.system });
-      store.setInteraction(id, r.interactionId, r.status);
+      store.setInteraction(id, r.interactionId, r.status, r.environmentId ? { environment_id: r.environmentId } : undefined);
       if (!opts.json) console.error(edim(`Digesting ${done.length} result(s) tagged ${opts.tag} -> task ${id}.`));
       await watchTask(store.getTask(id), DEFAULT_POLL_MS, opts.json);
     } catch (err) {
@@ -1864,85 +2073,256 @@ program
 
 // --- watch ----------------------------------------------------------------
 
+function thoughtPrinter() {
+  let started = false;
+  let endedNewline = true;
+  return {
+    onThought(chunk) {
+      if (!chunk) return;
+      if (!started) {
+        process.stderr.write(edim('[thinking] '));
+        started = true;
+      }
+      process.stderr.write(edim(chunk));
+      endedNewline = chunk.endsWith('\n');
+    },
+    flush() {
+      if (started && !endedNewline) {
+        process.stderr.write('\n');
+        endedNewline = true;
+      }
+    },
+  };
+}
+
+function toolStepLabel(step) {
+  const type = step && step.type;
+  if (!type) return null;
+  if (type === 'mcp_server_tool_call') {
+    const srv = step.server_name || 'mcp';
+    return step.name ? `mcp:${srv}.${step.name}` : `mcp:${srv}`;
+  }
+  if (type === 'function_call') return step.name ? `fn:${step.name}` : 'function';
+  if (/_call$/.test(type)) return type.replace(/_call$/, '');
+  return null;
+}
+
+function makeStreamHooks(id, printer, json, extraHooks) {
+  const e = extraHooks || {};
+  return {
+    onCreated(info) {
+      store.setInteraction(id, info.interactionId, info.status, {
+        ...(info.environmentId ? { environment_id: info.environmentId } : {}),
+        ...(info.lastEventId ? { last_event_id: info.lastEventId } : {}),
+      });
+      if (e.onCreated) e.onCreated(info);
+    },
+    onEventId(eventId) {
+      store.setLastEventId(id, eventId);
+    },
+    onThought(chunk) {
+      if (!json) printer.onThought(chunk);
+    },
+    onStep(step) {
+      if (json) return;
+      const label = toolStepLabel(step);
+      if (label) {
+        printer.flush();
+        console.error(edim(`[${hhmmss()}] ${id}: running ${label}...`));
+      }
+    },
+    onReconnect(info) {
+      if (!json) {
+        printer.flush();
+        const cursor = info.lastEventId ? ` from ${info.lastEventId}` : '';
+        console.error(edim(`[${hhmmss()}] ${id}: reconnecting stream${cursor} (`) + ecolorStatus(info.status) + edim(')'));
+      }
+    },
+  };
+}
+
+function storedToolsSafe(task) {
+  try {
+    return parseList(task.tools_json) || undefined;
+  } catch (_) {
+    return undefined;
+  }
+}
+
+function finishTerminalWatch(cur, r, json) {
+  if (isSuccess(r.status)) {
+    printResult(cur, r, json);
+    return true;
+  }
+  if (isResumable(r.status)) {
+    printResumable(cur, r, json);
+    return true;
+  }
+  if (isDone(r.status)) {
+    const errText = r.text || (r.raw && r.raw.error && r.raw.error.message) || null;
+    emit(json, { id: cur.id, status: r.status, error: errText }, () => {
+      console.error(`Task ${cur.id} ended: ${ecolorStatus(r.status)}`);
+      if (r.text) console.log(r.text);
+      else if (errText) console.error(errText);
+    });
+    process.exitCode = 1;
+    return true;
+  }
+  return false;
+}
+
+async function submitWatched(id, prompt, submitOpts, watchOpts) {
+  const w = watchOpts || {};
+  const useStream = w.stream !== false && !w.json;
+  if (!useStream) {
+    const r = await gemini.submit(prompt, submitOpts);
+    recordSubmitResult(id, r);
+    if (!w.json && w.submitMessage) console.error(edim(w.submitMessage));
+    await watchTask(store.getTask(id), DEFAULT_POLL_MS, w.json, { explicitInterval: true });
+    return;
+  }
+
+  const printer = thoughtPrinter();
+  let createdShown = false;
+  const showCreated = () => {
+    if (!createdShown && !w.json && w.submitMessage) {
+      createdShown = true;
+      console.error(edim(w.submitMessage));
+    }
+  };
+  let streamed;
+  try {
+    streamed = await gemini.submitStream(prompt, submitOpts, makeStreamHooks(id, printer, w.json, { onCreated: showCreated }));
+    printer.flush();
+  } catch (err) {
+    printer.flush();
+    const row = store.getTask(id);
+    if (row && row.interaction_id) {
+      showCreated();
+      // Stream broke after server accepted the interaction: hand off to bounded
+      // poll loop instead of losing the live task id or clobbering status.
+      await watchTask(row, DEFAULT_POLL_MS, w.json, { stream: false, initialFails: 1 });
+      return;
+    }
+    throw err;
+  }
+
+  showCreated();
+  if (streamed.fallbackToPoll) {
+    await watchTask(store.getTask(id), DEFAULT_POLL_MS, w.json, { stream: false });
+    return;
+  }
+  const cur = store.getTask(id);
+  persistOutcome(cur, streamed);
+  if (!streamed.imagePaths) streamed.imagePaths = parseList(store.getTask(id).images_json);
+  if (!w.json) console.error(edim(`[${hhmmss()}] ${id}: `) + ecolorStatus(streamed.status));
+  finishTerminalWatch(store.getTask(id), streamed, w.json);
+}
+
 async function watchTask(task, intervalMs, json, opts) {
+  const o = opts || {};
   let cur = task;
   let last = null;
-  let fails = 0;
+  let fails = o.initialFails || 0;
   let hops = 0;
+  let useStream = o.stream !== false && !json && !o.explicitInterval;
+  let prePolled = null;
+
   for (;;) {
     let r;
+    const printer = thoughtPrinter();
     try {
-      r = await refresh(cur);
-      fails = 0; // a clean poll resets the failure run
-    } catch (err) {
-      // A poll error must not sink a live task: keep its old status and try
-      // again next interval, exactly like watchBatch. Give up only once the
-      // failures pile up, so a task the server can't answer for can't hang the
-      // watch forever. (A 404 doesn't reach here -- refresh retires it and
-      // returns a terminal status, handled below.)
-      fails += 1;
-      if (fails >= WATCH_MAX_FAILS) {
-        const msg = `Gave up watching ${cur.id} after ${fails} consecutive poll failures: ${err.message}`;
-        emit(json, { id: cur.id, status: cur.status, error: msg }, () => console.error(edim(msg)));
-        process.exitCode = 1;
-        return;
+      if (prePolled) {
+        r = prePolled;
+        prePolled = null;
+      } else if (useStream && cur.interaction_id) {
+        const streamed = await gemini.watchStream(
+          cur.interaction_id,
+          { lastEventId: cur.last_event_id, isAgent: !!cur.agent, agent: cur.agent, tools: storedToolsSafe(cur) },
+          makeStreamHooks(cur.id, printer, json)
+        );
+        printer.flush();
+        if (streamed.fallbackToPoll) {
+          useStream = false;
+          r = await refresh(cur);
+        } else {
+          persistOutcome(cur, streamed);
+          if (!streamed.imagePaths) streamed.imagePaths = parseList(store.getTask(cur.id).images_json);
+          r = streamed;
+        }
+      } else {
+        r = await refresh(cur);
       }
-      await new Promise((r2) => setTimeout(r2, intervalMs));
-      continue;
+      fails = 0; // a clean poll/stream resets the failure run
+    } catch (err) {
+      printer.flush();
+      if (err && err.httpStatus === 404) {
+        store.setStatus(cur.id, 'incomplete', { error: EXPIRED_ERROR, continuation_token: null });
+        r = { status: 'incomplete', text: null, usage: null, raw: null };
+        fails = 0;
+      } else {
+        // A poll/stream error must not sink a live task: keep its old status and try
+        // again next interval, stopping cleanly at WATCH_MAX_FAILS.
+        fails += 1;
+        if (fails >= WATCH_MAX_FAILS) {
+          const msg = `Gave up watching ${cur.id} after ${fails} consecutive poll failures: ${err.message}`;
+          emit(json, { id: cur.id, status: cur.status, error: msg }, () => console.error(edim(msg)));
+          process.exitCode = 1;
+          return;
+        }
+        await new Promise((r2) => setTimeout(r2, intervalMs));
+        continue;
+      }
     }
     // Status chatter goes to stderr so `gemcatch watch x > out.txt` captures only
     // the result.
     if (r.status !== last && !json) {
-      console.error(edim(`[${new Date().toISOString().slice(11, 19)}] ${cur.id}: `) + ecolorStatus(r.status));
+      console.error(edim(`[${hhmmss()}] ${cur.id}: `) + ecolorStatus(r.status));
       last = r.status;
     }
-    if (isSuccess(r.status)) return printResult(cur, r, json);
-    if (isResumable(r.status)) {
-      if (opts && opts.autoContinue && r.continuationToken) {
-        if (hops >= MAX_CONTINUATION_HOPS) {
-          const msg = `Stopped auto-continuing ${cur.id} after ${hops} auto-hop(s). Resume with: gemcatch continue ${cur.id}`;
-          emit(json, { ...resumablePayload(cur, r), error: msg }, () => console.error(msg));
-          process.exitCode = 1;
-          return;
-        }
-        hops += 1;
-        cur = store.getTask(cur.id);
-        const next = await submitContinuation(cur, {
-          model: opts.model,
-          thinkingLevel: opts.thinkingLevel,
-          maxOutputTokens: opts.maxOutputTokens,
-          yes: opts.yes,
-          quiet: true,
-        });
-        cur = store.getTask(next.id);
-        last = null;
-        if (!json) console.error(edim(`[${hhmmss()}] ${cur.parent_id} -> ${cur.id}: continuing...`));
-        if (!isDone(next.r.status)) await new Promise((r2) => setTimeout(r2, intervalMs));
-        continue;
+    if (isResumable(r.status) && opts && opts.autoContinue && r.continuationToken) {
+      if (hops >= MAX_CONTINUATION_HOPS) {
+        const msg = `Stopped auto-continuing ${cur.id} after ${hops} auto-hop(s). Resume with: gemcatch continue ${cur.id}`;
+        emit(json, { ...resumablePayload(cur, r), error: msg }, () => console.error(msg));
+        process.exitCode = 1;
+        return;
       }
-      return printResumable(cur, r, json);
-    }
-    if (isDone(r.status)) {
-      emit(json, { id: cur.id, status: r.status, error: r.text || null }, () => {
-        console.error(`Task ${cur.id} ended: ${ecolorStatus(r.status)}`);
-        if (r.text) console.log(r.text);
+      hops += 1;
+      cur = store.getTask(cur.id);
+      const next = await submitContinuation(cur, {
+        model: opts.model,
+        thinkingLevel: opts.thinkingLevel,
+        maxOutputTokens: opts.maxOutputTokens,
+        yes: opts.yes,
+        quiet: true,
       });
-      process.exitCode = 1;
-      return;
+      cur = store.getTask(next.id);
+      last = null;
+      if (!json) console.error(edim(`[${hhmmss()}] ${cur.parent_id} -> ${cur.id}: continuing...`));
+      if (isDone(next.r.status)) {
+        prePolled = next.r;
+        if (!prePolled.imagePaths) prePolled.imagePaths = parseList(cur.images_json);
+      } else if (!useStream) {
+        await new Promise((r2) => setTimeout(r2, intervalMs));
+      }
+      continue;
     }
+    if (finishTerminalWatch(cur, r, json)) return;
     await new Promise((r2) => setTimeout(r2, intervalMs));
   }
 }
 
-program
-  .command('watch')
-  .argument('<id>', 'task id')
-  .option('-i, --interval <seconds>', 'poll interval', (v) => parseFloat(v))
-  .option('--continue', 'auto-continue paused requires_continuation hops until finished')
-  .option('--yes', 'confirm agent cost without asking if continuing an agent run')
-  .option('--json', 'machine-readable output')
-  .description('poll until the task finishes, then print the result')
-  .action(async (id, opts) => {
+addWatchStreamOptions(
+  program
+    .command('watch')
+    .argument('<id>', 'task id')
+    .option('-i, --interval <seconds>', 'poll interval (forces polling)', (v) => parseFloat(v))
+    .option('--continue', 'auto-continue paused requires_continuation hops until finished')
+    .option('--yes', 'confirm agent cost without asking if continuing an agent run')
+    .option('--json', 'machine-readable output')
+)
+  .description('stream or poll until the task finishes, then print the result')
+  .action(async (id, opts, cmd) => {
     const task = needTask(id);
     try {
       // Serve a completed result from cache -- present, not merely truthy, so an
@@ -1957,6 +2337,8 @@ program
       await watchTask(task, opts.interval ? opts.interval * 1000 : DEFAULT_POLL_MS, opts.json, {
         autoContinue: !!opts.continue,
         yes: opts.yes,
+        stream: opts.stream,
+        explicitInterval: cmd.getOptionValueSource('interval') === 'cli',
       });
     } catch (err) {
       die(err);
@@ -2038,6 +2420,96 @@ program
     const n = store.removeMany(doomed.map((t) => t.id));
     for (const t of doomed) removeImages(t);
     console.log(`Pruned ${n} task${n === 1 ? '' : 's'}.`);
+  });
+
+// --- artifacts ------------------------------------------------------------
+
+program
+  .command('artifacts')
+  .argument('<id>', 'task id with a sandbox environment_id')
+  .option('--path <dir>', 'remote file or directory path inside the sandbox')
+  .option('--recursive', 'recursively download subdirectories as a tar archive')
+  .option('--out <dir>', 'output directory or file path (default: ./<id>-artifacts)')
+  .option('--json', 'machine-readable output')
+  .description('download files generated in an antigravity sandbox environment')
+  .action(async (id, opts) => {
+    try {
+      let task = needTask(id);
+      if (opts.path) {
+        const norm = String(opts.path).replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+        if (norm.split('/').includes('..') || norm.includes('\0')) {
+          throw new Error(`unsafe --path '${opts.path}'`);
+        }
+      }
+      if (!task.environment_id && task.interaction_id && (!isDone(task.status) || gemini.isAntigravityAgent(task.agent))) {
+        await refresh(task);
+        task = store.getTask(task.id);
+      }
+      if (!task.environment_id) {
+        throw new Error(`Task ${task.id} has no sandbox environment_id (run with --agent antigravity and --env)`);
+      }
+      const res = await gemini.downloadEnvironmentFiles(task.environment_id, {
+        path: opts.path,
+        recursive: !!opts.recursive,
+      });
+      const isTar = tar.isTarArchive(res.buffer, res.contentType);
+      if (isTar) {
+        const rawOut = opts.out ? String(opts.out) : '';
+        const existingDir = rawOut && fs.existsSync(rawOut) && fs.statSync(rawOut).isDirectory();
+        if (rawOut && /\.tar$/i.test(rawOut) && !existingDir) {
+          const destFile = path.resolve(rawOut);
+          fs.mkdirSync(path.dirname(destFile), { recursive: true, mode: 0o700 });
+          fs.writeFileSync(destFile, res.buffer, { mode: 0o600 });
+          emit(
+            opts.json,
+            { id: task.id, environment_id: task.environment_id, format: 'tar', file: destFile, bytes: res.buffer.length },
+            () => console.log(`Saved archive ${destFile} (${res.buffer.length} bytes).`)
+          );
+          return;
+        }
+        const outDir = path.resolve(opts.out || `${task.id}-artifacts`);
+        const extracted = tar.extract(res.buffer, outDir);
+        emit(
+          opts.json,
+          {
+            id: task.id,
+            environment_id: task.environment_id,
+            format: 'tar',
+            out: outDir,
+            files: extracted.map((f) => ({ path: f.path, bytes: f.bytes })),
+          },
+          () => {
+            if (!extracted.length) {
+              console.log(`No files extracted into ${outDir}.`);
+              return;
+            }
+            console.log(`Extracted ${extracted.length} file(s) to ${outDir}:`);
+            for (const f of extracted) console.log(`  ${f.path} (${f.bytes} bytes)`);
+          }
+        );
+        return;
+      }
+
+      const leaf = path.basename(String(opts.path || '').replace(/^\/+|\/+$/g, '')) || 'artifact';
+      if (leaf === '.' || leaf === '..') {
+        throw new Error(`unsafe target filename '${leaf}'`);
+      }
+      const outDir = path.resolve(`${task.id}-artifacts`);
+      const targetOut = opts.out
+        ? /[\\/]$/.test(opts.out) || (fs.existsSync(opts.out) && fs.statSync(opts.out).isDirectory())
+          ? path.resolve(opts.out, leaf)
+          : path.resolve(opts.out)
+        : path.join(outDir, leaf);
+      fs.mkdirSync(path.dirname(targetOut), { recursive: true, mode: 0o700 });
+      fs.writeFileSync(targetOut, res.buffer, { mode: 0o600 });
+      emit(
+        opts.json,
+        { id: task.id, environment_id: task.environment_id, format: 'file', file: targetOut, bytes: res.buffer.length },
+        () => console.log(`Saved ${targetOut} (${res.buffer.length} bytes).`)
+      );
+    } catch (err) {
+      die(err);
+    }
   });
 
 // --- stats ----------------------------------------------------------------

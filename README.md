@@ -84,12 +84,13 @@ This week in AI: ...
 | `gemcatch get <id>` | Prints the full response if complete, otherwise the current status. On a [plan](#see-the-plan-before-you-pay-for-the-run), the plan plus the approve/refine commands. |
 | `gemcatch refine <id> "<instruction>"` | Sends an instruction back to a plan and returns a revised plan. |
 | `gemcatch approve <id>` | Approves a plan and submits the research run it describes. |
-| `gemcatch followup <id> "<instruction>"` | Sends a follow-up question on a completed task or report using a model. |
+| `gemcatch followup <id> "<instruction>"` | Sends a follow-up question on a completed task or report (plain model for Deep Research; keeps `agent` and `environment` on Antigravity). |
 | `gemcatch continue <id>` | Resumes a paused `requires_continuation` Long Decode task using its `continuation_token`. |
+| `gemcatch artifacts <id>` | Downloads generated files or `.tar` snapshots from an Antigravity sandbox environment. |
 | `gemcatch list` | All tasks, newest first: id, age, status, prompt. Plan and follow-up chains are indented under their root. |
 | `gemcatch export` | Concatenates finished results, each under its prompt, to stdout or a file (Markdown or JSON). |
 | `gemcatch digest` | Feeds a tag's completed results through one Gemini call into a single summary. |
-| `gemcatch watch <id>` | Polls until the task finishes, then prints the result. |
+| `gemcatch watch <id>` | Streams live thoughts over SSE (or polls with `--no-stream`/`-i`) until done, then prints the result. |
 | `gemcatch sync` | Refreshes every in-flight task in one pass. |
 | `gemcatch daemon` | Keeps polling in-flight tasks on a loop, so results are cached before they expire. |
 | `gemcatch cancel <id>` | Asks the API to stop an in-flight task. |
@@ -103,10 +104,12 @@ Useful flags:
 | --- | --- | --- |
 | `--json` | most commands | Machine-readable output. |
 | `-m, --model <id>` | `research`, `batch`, `followup`, `continue` | Override the model. |
-| `--thinking-level <level>` | `research`, `batch`, `followup`, `continue` | Reasoning depth: `low`, `medium`, `high`, `xhigh`. `minimal` works on Gemini 3.x models except 3.8 Flash. |
+| `--thinking-level <level>` | `research`, `batch`, `followup`, `continue` | Reasoning depth: `low`, `medium`, `high` (`xhigh` on `gemini-4-hydrogen` and `gemini-4-neon`; `minimal` on older 3.x models). |
 | `--max-output-tokens <n>` | `research`, `batch`, `followup`, `continue` | Maximum output tokens (`1` to `1048576`). Values over `65536` enable multi-hop Long Decode. |
-| `-a, --agent <id>` | `research`, `batch` | Submit to a [research agent](#research-agents) instead of a model. Mutually exclusive with `--model`. |
-| `--plan` | `research`, `batch` | Ask the agent for a [research plan](#see-the-plan-before-you-pay-for-the-run) first, to refine and approve. Needs `--agent`. |
+| `-a, --agent <id>` | `research`, `batch` | Submit to a [research or coding agent](#research-agents) instead of a model. Mutually exclusive with `--model`. |
+| `--agent-model <id>` | `research`, `batch`, `followup` | Override model on `--agent antigravity` (`gemini-4-hydrogen`, `gemini-4-carbon`, `gemini-4-argon`, `gemini-4-neon`, `gemini-3.8-flash`, `gemini-3.6-flash`, `gemini-3.5-flash-lite`). |
+| `--env <remote\|id>` | `research`, `batch`, `followup` | Sandbox environment for Antigravity runs (`remote`, an existing `environment_id`, or `none`). |
+| `--plan` | `research`, `batch` | Ask Deep Research for a [research plan](#see-the-plan-before-you-pay-for-the-run) first, to refine and approve. |
 | `--attach <path\|url>` | `research`, `batch` | Attach a PDF, Office doc, OpenDocument, CSV or image ([your own data](#research-over-your-own-data)). Repeatable. |
 | `--pages <start-end>` | `research`, `batch` | Page or slide range for PDF, Word, and presentation attachments (e.g. `1-10`). |
 | `--sheet <index>` | `research`, `batch` | 1-indexed worksheet for `.xlsx`, `.xls`, and `.ods` attachments. |
@@ -119,8 +122,12 @@ Useful flags:
 | `-s, --system <text>` | `research`, `batch` | Set a system instruction. |
 | `-f, --file <path>` | `research` | Read the prompt from a file. |
 | `-t, --tag <tag>` | `research`, `batch`, `list` | Label tasks and filter them. |
-| `-w, --watch` | `research`, `batch`, `followup`, `continue` | Submit and wait, in one command. (`continue -w` auto-continues further hops.) |
+| `-w, --watch` | `research`, `batch`, `followup`, `continue` | Submit and wait (`research -w` streams thoughts over SSE to stderr; `continue -w` auto-continues further hops). |
+| `--stream` / `--no-stream` | `research`, `watch`, `followup`, `continue` | Stream SSE events with `last_event_id` resume (default for interactive `-w`/`watch`), or force polling with `--no-stream`. |
 | `--continue` | `watch` | Auto-continue paused `requires_continuation` hops until finished. |
+| `--path <dir>` | `artifacts` | Remote file or directory subpath inside the sandbox to download. |
+| `--recursive` | `artifacts` | Recursively download sandbox directories as a `.tar` snapshot. |
+| `--out <dir>` | `artifacts` | Destination directory, file path, or `.tar` output filename. |
 | `--separator <str>` | `batch` | Split the file on this delimiter line for multi-line prompts. |
 | `-i, --interval <s>` | `watch`, `daemon` | Poll rate in seconds; must be > 0. Default 10s for `watch`, 300s for `daemon`. |
 | `--exit-when-idle` | `daemon` | Stop once nothing is left in flight. |
@@ -189,6 +196,7 @@ Task 8f3a1c04 submitted. Run: gemcatch get 8f3a1c04 when ready.
 | --- | --- |
 | `deep-research` | `deep-research-preview-04-2026` |
 | `deep-research-max` | `deep-research-max-preview-04-2026` |
+| `antigravity` | `antigravity-preview-09-2026` |
 | anything else | passed through unchanged (future agent ids work without a gemcatch release; a bad id fails fast with the API's own 4xx) |
 
 An agent is sent **instead of** a model — the agent picks its own models — so `--model` and `--agent` together is an error, and nothing is submitted.
@@ -304,7 +312,33 @@ $ gemcatch followup ab12cd34 "Focus only on EMEA margins"
 Task 3f9c210e submitted (follows up ab12cd34). Run: gemcatch get 3f9c210e when ready.
 ```
 
-You can override the model or reasoning depth (`gemcatch followup ab12cd34 "..." -m gemini-4-carbon --thinking-level xhigh -w`), and follow-ups inherit the parent's tag, so `list --tag` and `export --tag` keep them with the report. A follow-up is an ordinary model call, billed per token, so there is no spend prompt and `stats` doesn't price it at the agent's band. A plan nobody approved has no report to ask about and is refused, and an interaction the free tier has already dropped gets the 1-day/55-day retention note instead of a bare 404.
+You can override the model or reasoning depth (`gemcatch followup ab12cd34 "..." -m gemini-4-neon --thinking-level xhigh -w`), and follow-ups inherit the parent's tag, so `list --tag` and `export --tag` keep them with the report. A Deep Research follow-up is an ordinary model call, billed per token, so there is no spend prompt and `stats` doesn't price it at the agent's band. (Completed `--agent antigravity` tasks keep both `agent` and `environment` across follow-ups instead of dropping to a plain model.) A plan nobody approved has no report to ask about and is refused, and an interaction the free tier has already dropped gets the 1-day/55-day retention note instead of a bare 404.
+
+### Coding in a sandbox: `--agent antigravity` and `gemcatch artifacts`
+
+The [Antigravity managed agent](https://ai.google.dev/gemini-api/docs/antigravity-agent) (`antigravity-preview-09-2026`) executes code, searches docs and the web, and reads or edits files inside a hosted sandbox environment. Unlike Deep Research per-task price bands, Antigravity is billed at the underlying model's token rates and does not bill sandbox compute during preview.
+
+```console
+$ gemcatch research "Write a Python benchmark script and save results.json" -a antigravity -w
+Agent antigravity-preview-09-2026 (model: gemini-4-hydrogen, env: remote): token-billed at model rates (no per-task price band; remote sandbox unbilled during preview) (preview rates, subject to change).
+Submit? [y/N] y
+Task b41d09ac submitted.
+[thinking] Planning benchmark harness...
+[11:02:14] b41d09ac: completed
+Saved the benchmark script and wrote results.json inside the sandbox.
+
+$ gemcatch followup b41d09ac "Add CSV export too" --agent-model gemini-4-carbon --yes
+Task c90f2e11 submitted (follows up b41d09ac). Run: gemcatch get c90f2e11 when ready.
+
+$ gemcatch artifacts c90f2e11 --recursive --out ./sandbox-out
+Extracted 2 file(s) to ./sandbox-out:
+  bench.py (1842 bytes)
+  results.json (412 bytes)
+```
+
+Use `--agent-model` to pick from `gemini-4-hydrogen` (default), `gemini-4-carbon`, `gemini-4-argon`, `gemini-4-neon`, `gemini-3.8-flash`, `gemini-3.6-flash`, or `gemini-3.5-flash-lite`. `--env` defaults to `remote` on new Antigravity runs (and can take an existing `environment_id` or `none`). Live SSE streaming in `research -w` and `watch <id>` prints thought summaries and active tool-step status lines to stderr so `> report.md` captures only the final output, stores `last_event_id` checkpoints in SQLite, and automatically checks status and reconnects if a stream drops before completion. Pass `--no-stream` to fall back to interval polling.
+
+`gemcatch artifacts <id>` downloads from the Environment Files endpoint (`/v1beta/environments/{envId}/files`), saving single raw files (`--path results.json --out ./results.json`) or validating and unpacking `.tar` archives cleanly while rejecting symlinks, absolute paths, and `..` traversal entries.
 
 ### Long outputs: `--max-output-tokens` and `gemcatch continue`
 
@@ -332,7 +366,7 @@ Task c10f8a21 submitted (continues 9a4b12f0).
 
 ## Research over your own data
 
-`--attach` and its slicing flags (`--pages`, `--sheet`, `--cells`) work on model runs and `--agent` runs alike. The source-tool and chart flags (`--mcp`, `--file-search`, `--no-web` and `--visualize`) are Deep Research agent features, so those still need `--agent` and stop in one line if passed without it.
+`--attach` and its slicing flags (`--pages`, `--sheet`, `--cells`) work on model runs and `--agent` runs alike. The source flags (`--mcp`, `--file-search`, `--no-web`) work on Deep Research and Antigravity (`--mcp-name` normalizes derived host names to lowercase `[a-z0-9_-]` on Antigravity), while `--visualize` and `--plan` are Deep Research features. On Antigravity, setting an `--env` automatically enables sandbox filesystem tools alongside built-in search and code execution.
 
 ### Files and slicing: `--attach`, `--pages`, `--sheet`, `--cells`
 
@@ -424,7 +458,8 @@ CREATE TABLE tasks (id TEXT PRIMARY KEY, prompt TEXT, interaction_id TEXT,
 -- plus model, system_instruction, tag, error, usage, updated_at, agent, citations,
 --      collaborative_planning, previous_interaction_id, kind, parent_id,
 --      tools_json, attachments_json, visualization, images_json, thinking_level,
---      max_output_tokens, continuation_token
+--      max_output_tokens, continuation_token, last_event_id, environment_id,
+--      agent_model
 ```
 
 `research` calls `interactions.create({model, input, background: true})` via [`@google/genai`](https://www.npmjs.com/package/@google/genai) and keeps the returned `id`. The polling commands call `interactions.get(id)` and write the status back. Once a task completes, the text is cached in the `result` column — `gemcatch get` then answers from disk without touching the network.
@@ -479,6 +514,7 @@ Transient failures are retried with exponential backoff and full jitter, honouri
 | `GEMCATCH_RPM` | Requests/minute ceiling. Default `15` (the free tier). `0` disables pacing. |
 | `GEMCATCH_MAX_RETRIES` | Extra attempts on a transient failure. Default `4`. `0` disables retries. |
 | `GEMCATCH_WATCH_MAX_FAILS` | Consecutive poll failures before `watch`/`batch -w` give up. Default `10`. |
+| `GEMCATCH_MAX_STREAM_RECONNECTS` | Consecutive empty SSE drops before a stream gives up. Default `5`. |
 | `GEMCATCH_BASE_URL` | Override the API endpoint (proxy/gateway/testing). |
 | `GEMCATCH_FORCE_REST` | `1` bypasses the SDK and uses raw `fetch`. |
 | `NO_COLOR` | Disable colour output. |

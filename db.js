@@ -57,6 +57,10 @@ const MIGRATIONS = [
   // 0.8.0: Long Decode max_output_tokens and continuation_token (NULL when unused).
   ['max_output_tokens', 'INTEGER'],
   ['continuation_token', 'TEXT'],
+  // 0.10.0: SSE resume cursor, Antigravity environment ID, and agent model override.
+  ['last_event_id', 'TEXT'],
+  ['environment_id', 'TEXT'],
+  ['agent_model', 'TEXT'],
 ];
 
 let _db = null;
@@ -103,11 +107,11 @@ function createTask(fields) {
       'INSERT INTO tasks (id, prompt, status, created_at, updated_at, model, system_instruction, tag, agent, ' +
         'kind, parent_id, collaborative_planning, previous_interaction_id, ' +
         'tools_json, attachments_json, visualization, images_json, thinking_level, ' +
-        'max_output_tokens, continuation_token) ' +
+        'max_output_tokens, continuation_token, last_event_id, environment_id, agent_model) ' +
         'VALUES (@id, @prompt, @status, @now, @now, @model, @system_instruction, @tag, @agent, ' +
         '@kind, @parent_id, @collaborative_planning, @previous_interaction_id, ' +
         '@tools_json, @attachments_json, @visualization, @images_json, @thinking_level, ' +
-        '@max_output_tokens, @continuation_token)'
+        '@max_output_tokens, @continuation_token, @last_event_id, @environment_id, @agent_model)'
     )
     .run({
       id,
@@ -131,6 +135,9 @@ function createTask(fields) {
       thinking_level: t.thinkingLevel || null,
       max_output_tokens: t.maxOutputTokens == null ? null : t.maxOutputTokens,
       continuation_token: t.continuationToken || null,
+      last_event_id: t.lastEventId || null,
+      environment_id: t.environmentId || null,
+      agent_model: t.agentModel || null,
     });
   return id;
 }
@@ -150,25 +157,41 @@ function getTask(id) {
   return hits[0] || null;
 }
 
-function setInteraction(id, interactionId, status) {
-  db()
-    .prepare('UPDATE tasks SET interaction_id = ?, status = ?, updated_at = ? WHERE id = ?')
-    .run(interactionId, status, Date.now(), id);
+function updateTask(id, sets, params, extra, keys) {
+  const e = extra || {};
+  const allSets = sets.concat('updated_at = @now');
+  const allParams = { ...params, id, now: Date.now() };
+  for (const key of keys) {
+    if (e[key] !== undefined) {
+      allSets.push(`${key} = @${key}`);
+      allParams[key] = e[key];
+    }
+  }
+  db().prepare(`UPDATE tasks SET ${allSets.join(', ')} WHERE id = @id`).run(allParams);
+}
+
+function setInteraction(id, interactionId, status, extra) {
+  updateTask(id, ['interaction_id = @interactionId', 'status = @status'], { interactionId, status }, extra, [
+    'environment_id',
+    'last_event_id',
+  ]);
+}
+
+function setLastEventId(id, lastEventId) {
+  if (!lastEventId) return;
+  db().prepare('UPDATE tasks SET last_event_id = ?, updated_at = ? WHERE id = ?').run(lastEventId, Date.now(), id);
 }
 
 // Only overwrites result/error/usage when the caller supplies them, so a poll
 // that returns no text can't blank out a result we already stored.
 function setStatus(id, status, extra) {
-  const e = extra || {};
-  const sets = ['status = @status', 'updated_at = @now'];
-  const params = { id, status, now: Date.now() };
-  for (const key of ['result', 'error', 'usage', 'citations', 'images_json', 'continuation_token']) {
-    if (e[key] !== undefined) {
-      sets.push(`${key} = @${key}`);
-      params[key] = e[key];
-    }
-  }
-  db().prepare(`UPDATE tasks SET ${sets.join(', ')} WHERE id = @id`).run(params);
+  updateTask(
+    id,
+    ['status = @status'],
+    { status },
+    extra,
+    ['result', 'error', 'usage', 'citations', 'images_json', 'continuation_token', 'last_event_id', 'environment_id']
+  );
 }
 
 function listTasks(opts) {
@@ -272,6 +295,7 @@ module.exports = {
   getTask,
   childTasks,
   setInteraction,
+  setLastEventId,
   setStatus,
   listTasks,
   activeTasks,
