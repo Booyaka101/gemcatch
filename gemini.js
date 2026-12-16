@@ -12,15 +12,126 @@ const DEFAULT_MODEL = process.env.GEMCATCH_MODEL || 'gemini-4-hydrogen';
 
 const THINKING_LEVELS = Object.freeze(['low', 'medium', 'high', 'xhigh', 'minimal']);
 // Verified agent_config.model values supported by antigravity-preview-09-2026.
+// gemini-4-argon was deprecated on 2026-12-15 and maps to gemini-4-carbon.
 const ANTIGRAVITY_MODELS = Object.freeze([
   'gemini-4-hydrogen',
   'gemini-4-carbon',
-  'gemini-4-argon',
   'gemini-4-neon',
   'gemini-3.8-flash',
   'gemini-3.6-flash',
   'gemini-3.5-flash-lite',
 ]);
+const DEPRECATED_AGENT_MODELS = Object.freeze({
+  'gemini-4-argon': Object.freeze({ replacement: 'gemini-4-carbon', deprecatedOn: '2026-12-15' }),
+});
+
+// Verified standard paid-tier token pricing (USD per 1M tokens, verified 2026-12-16).
+const FLASH_2026_PRICE = Object.freeze({ input: 0.75, output: 3.75, cached: 0.075, freeTier: true });
+const FLASH_2027_PRICE = Object.freeze({ input: 1.5, output: 7.5, cached: 0.15, freeTier: true });
+const FLASH_2027_EFFECTIVE_MS = Date.parse('2027-01-01T00:00:00Z');
+
+const MODEL_TOKEN_PRICES = Object.freeze({
+  'gemini-4-carbon': Object.freeze({ input: 4.0, output: 20.0, cached: 0.2, freeTier: false }),
+  'gemini-4-neon': Object.freeze({ input: 3.0, output: 15.0, cached: 0.15, freeTier: false }),
+  'gemini-4-hydrogen': Object.freeze({ input: 1.5, output: 7.5, cached: 0.075, freeTier: true }),
+  'gemini-3.8-flash': Object.freeze({ ...FLASH_2026_PRICE, effective2027: FLASH_2027_PRICE }),
+  'gemini-3.6-flash': Object.freeze({ ...FLASH_2026_PRICE, effective2027: FLASH_2027_PRICE }),
+  'gemini-3.5-flash-lite': Object.freeze({ input: 0.3, output: 2.5, cached: 0.03, freeTier: true }),
+});
+
+const USAGE_FIELD_GROUPS = {
+  input: ['total_input_tokens', 'input_tokens', 'prompt_token_count', 'promptTokenCount'],
+  output: ['total_output_tokens', 'output_tokens', 'candidates_token_count', 'candidatesTokenCount'],
+  thought: ['total_thought_tokens', 'thought_tokens', 'thoughts_token_count', 'thoughtsTokenCount'],
+  cached: ['total_cached_tokens', 'cached_tokens', 'cached_content_token_count', 'cachedContentTokenCount'],
+  total: ['total_tokens', 'totalTokenCount'],
+};
+
+function resolveModelId(modelId) {
+  if (typeof modelId !== 'string') return '';
+  const clean = modelId.trim().replace(/^models\//i, '').toLowerCase();
+  const dep = DEPRECATED_AGENT_MODELS[clean];
+  return dep ? dep.replacement : clean;
+}
+
+function modelTokenPrice(modelId, asOfDate) {
+  const resolved = resolveModelId(modelId);
+  const entry = resolved ? MODEL_TOKEN_PRICES[resolved] : null;
+  if (!entry) return null;
+  const ts =
+    asOfDate == null
+      ? Date.now()
+      : asOfDate instanceof Date
+        ? asOfDate.getTime()
+        : typeof asOfDate === 'number'
+          ? asOfDate
+          : Date.parse(String(asOfDate));
+  const at = Number.isFinite(ts) ? ts : Date.now();
+  const tier = entry.effective2027 && at >= FLASH_2027_EFFECTIVE_MS ? entry.effective2027 : entry;
+  return {
+    model: resolved,
+    input: tier.input,
+    output: tier.output,
+    cached: tier.cached,
+    freeTier: tier.freeTier,
+  };
+}
+
+function pickFiniteTokenCount(obj, keys) {
+  for (const k of keys) {
+    const v = obj[k];
+    if (typeof v === 'number' && Number.isFinite(v)) return v;
+  }
+  return null;
+}
+
+function normalizeUsage(raw) {
+  if (raw == null) return null;
+  let obj = raw;
+  if (typeof raw === 'string') {
+    if (!raw.trim()) return null;
+    try {
+      obj = JSON.parse(raw);
+    } catch (_) {
+      return null;
+    }
+  }
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return null;
+  const rawInput = pickFiniteTokenCount(obj, USAGE_FIELD_GROUPS.input);
+  const rawOutput = pickFiniteTokenCount(obj, USAGE_FIELD_GROUPS.output);
+  const rawThought = pickFiniteTokenCount(obj, USAGE_FIELD_GROUPS.thought);
+  const rawCached = pickFiniteTokenCount(obj, USAGE_FIELD_GROUPS.cached);
+  const rawTotal = pickFiniteTokenCount(obj, USAGE_FIELD_GROUPS.total);
+  if (rawInput === null && rawOutput === null && rawThought === null && rawCached === null && rawTotal === null) {
+    return null;
+  }
+  const input_tokens = rawInput ?? 0;
+  const output_tokens = rawOutput ?? 0;
+  const thought_tokens = rawThought ?? 0;
+  const cached_tokens = rawCached ?? 0;
+  const total_tokens = rawTotal ?? input_tokens + output_tokens + thought_tokens;
+  const has_breakdown = rawInput !== null || rawOutput !== null;
+  return { input_tokens, output_tokens, thought_tokens, cached_tokens, total_tokens, has_breakdown };
+}
+
+function estimateTokenCost(modelId, rawUsage, asOfDate) {
+  const usage = normalizeUsage(rawUsage);
+  const price = modelTokenPrice(modelId, asOfDate);
+  if (!usage || !usage.has_breakdown || !price) return null;
+  const uncachedInput = Math.max(0, usage.input_tokens - usage.cached_tokens);
+  const input_usd = (uncachedInput / 1e6) * price.input;
+  const cached_usd = (usage.cached_tokens / 1e6) * price.cached;
+  const output_usd = ((usage.output_tokens + usage.thought_tokens) / 1e6) * price.output;
+  const usd = input_usd + cached_usd + output_usd;
+  return {
+    model: price.model,
+    usd,
+    input_usd,
+    output_usd,
+    cached_usd,
+    free_tier: price.freeTier,
+  };
+}
 // Unified 1M-token context window ceiling for Long Decode. Values above
 // 65,536 trigger multi-hop generation on the server under background: true.
 const MAX_OUTPUT_TOKENS_LIMIT = 1048576;
@@ -48,12 +159,21 @@ function validateThinkingLevel(level, model, agent) {
   return level;
 }
 
-function validateAgentModel(agentModel, agent) {
+function validateAgentModel(agentModel, agent, opts) {
   if (agentModel === undefined || agentModel === null) return undefined;
   const bad = (message) => Object.assign(new Error(message), { code: 'BAD_AGENT_MODEL' });
   if (!agent) throw bad('--agent-model applies to --agent runs, not model runs (use -m/--model)');
   if (!isAntigravityAgent(agent)) {
     throw bad(`--agent-model applies to antigravity agents, not ${agent}`);
+  }
+  const dep = DEPRECATED_AGENT_MODELS[agentModel];
+  if (dep) {
+    if (!(opts && opts.quiet)) {
+      console.error(
+        `Note: --agent-model '${agentModel}' was deprecated on ${dep.deprecatedOn} and maps to '${dep.replacement}'.`
+      );
+    }
+    return dep.replacement;
   }
   if (!ANTIGRAVITY_MODELS.includes(agentModel)) {
     throw bad(`invalid --agent-model '${agentModel}' (choose from: ${ANTIGRAVITY_MODELS.join(', ')})`);
@@ -122,9 +242,13 @@ function resolveAgent(id) {
 // Overridable for tests and for routing via a proxy/gateway.
 const REST_BASE =
   process.env.GEMCATCH_BASE_URL || 'https://generativelanguage.googleapis.com/v1beta/interactions';
-// The Files API shares the Interactions API's version root, with uploads under
-// /upload/<version>/files. Derived from REST_BASE so a gateway moves both.
+// The Files and Environment upload APIs share the Interactions API's version
+// root with an explicit /upload/ prefix. Derived from REST_BASE so a gateway moves both.
 const API_ROOT = REST_BASE.replace(/\/interactions\/?$/, '');
+const UPLOAD_ROOT = (() => {
+  const root = new URL(API_ROOT);
+  return `${root.origin}/upload${root.pathname.replace(/\/$/, '')}`;
+})();
 
 function envNum(name, dflt) {
   const raw = process.env[name];
@@ -429,8 +553,9 @@ function sdkClient() {
     return _client;
   }
   // apiKey() throws before the memo is written, so a missing key keeps
-  // reporting itself instead of being cached as "no SDK".
-  _client = new GoogleGenAI({ apiKey: apiKey() });
+  // reporting itself instead of being cached as "no SDK". Environments is a
+  // v1beta API, so request v1beta explicitly instead of the SDK's v1 default.
+  _client = new GoogleGenAI({ apiKey: apiKey(), httpOptions: { apiVersion: 'v1beta' } });
   return _client;
 }
 
@@ -449,14 +574,22 @@ function sdkFiles() {
 
 function sdkEnvironments() {
   const c = sdkClient();
-  const e = c && c.environments;
-  return e && e.files && typeof e.files.download === 'function' ? e : null;
+  return (c && c.environments) || null;
 }
 
 function environmentResourceName(envId) {
   const clean = String(envId || '').replace(/^\/+|\/+$/g, '');
   if (!clean) throw Object.assign(new Error('environment_id is required'), { code: 'BAD_ENVIRONMENT' });
   return clean.startsWith('environments/') ? clean : `environments/${clean}`;
+}
+
+function normalizeRemotePath(remotePath) {
+  const norm = String(remotePath || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+  const segs = norm.split('/').filter(Boolean);
+  if (!segs.length || segs.some((s) => s === '.' || s === '..') || norm.includes('\0')) {
+    throw Object.assign(new Error(`unsafe or empty sandbox path '${remotePath}'`), { code: 'BAD_ENVIRONMENT_PATH' });
+  }
+  return segs;
 }
 
 async function fetchChecked(url, init) {
@@ -613,14 +746,48 @@ function restHeaders() {
 
 // --- operations -----------------------------------------------------------
 
-function redactMsg(msg, tools, attachments) {
-  const urls = (attachments || []).map((a) => a.uri).filter(Boolean);
+function environmentUrls(env) {
+  if (!env || typeof env !== 'object' || !Array.isArray(env.sources)) return [];
+  return env.sources.map((s) => s && s.source).filter((u) => /^https?:\/\//i.test(String(u || '')));
+}
+
+function redactMsg(msg, tools, attachments, extraUrls) {
+  const urls = (attachments || []).map((a) => a.uri).filter(Boolean).concat(extraUrls || []);
   return redactText(msg, tools, urls);
 }
 
-function redactError(err, tools, attachments) {
-  err.message = redactMsg(err.message, tools, attachments);
+function redactError(err, tools, attachments, extraUrls) {
+  err.message = redactMsg(err.message, tools, attachments, extraUrls);
   return err;
+}
+
+function validateEnvironmentSpec(env) {
+  if (typeof env === 'string') return env;
+  if (!env || typeof env !== 'object' || Array.isArray(env)) {
+    throw Object.assign(new Error('invalid environment specification'), { code: 'BAD_ENVIRONMENT' });
+  }
+  const out = { ...env };
+  if (!out.type) out.type = 'remote';
+  if (out.sources !== undefined) {
+    if (!Array.isArray(out.sources) || !out.sources.length) {
+      throw Object.assign(new Error('environment.sources must be a non-empty array'), { code: 'BAD_ENVIRONMENT' });
+    }
+    for (const s of out.sources) {
+      if (!s || typeof s !== 'object') {
+        throw Object.assign(new Error('environment source entry must be an object'), { code: 'BAD_ENVIRONMENT' });
+      }
+      if (s.target !== undefined) {
+        const t = String(s.target).trim();
+        if (!t || t === '/') {
+          throw Object.assign(new Error("environment source target cannot be root '/'"), { code: 'BAD_ENVIRONMENT' });
+        }
+      }
+      if (s.type === 'repository' && (!s.source || !String(s.source).trim())) {
+        throw Object.assign(new Error('repository source requires a source URL'), { code: 'BAD_ENVIRONMENT' });
+      }
+    }
+  }
+  return out;
 }
 
 function buildCreateBody(prompt, opts) {
@@ -661,7 +828,7 @@ function buildCreateBody(prompt, opts) {
     if (o.visualization) {
       throw Object.assign(new Error('--visualize applies to Deep Research agents, not antigravity'), { code: 'BAD_FLAG' });
     }
-    if (o.environment && o.environment !== 'none') body.environment = o.environment;
+    if (o.environment && o.environment !== 'none') body.environment = validateEnvironmentSpec(o.environment);
     else if (o.environment === undefined && !o.continuationToken) body.environment = 'remote';
     if (agentModel) body.agent_config = { type: 'antigravity', model: agentModel };
   } else {
@@ -702,7 +869,7 @@ async function submit(prompt, opts) {
     });
   } catch (err) {
     // A 400 can quote the request back; MCP header values are credentials.
-    throw redactError(err, o.tools, o.attachments);
+    throw redactError(err, o.tools, o.attachments, environmentUrls(o.environment));
   }
   return shape(r, { isAgent: !!o.agent });
 }
@@ -781,6 +948,7 @@ async function consumeResumableStream({ body, interactionId, lastEventId, isAgen
   let createdNotified = Boolean(currentId);
   let emptyPasses = 0;
   const stepsByIndex = new Map();
+  const envUrls = environmentUrls(body && body.environment);
 
   for (;;) {
     let sawEventInPass = false;
@@ -804,7 +972,7 @@ async function consumeResumableStream({ body, interactionId, lastEventId, isAgen
         return openResumeStream(currentId, cursor);
       });
     } catch (err) {
-      throw redactError(err, tools, attachments);
+      throw redactError(err, tools, attachments, envUrls);
     }
 
     if (!stream || typeof stream[Symbol.asyncIterator] !== 'function') {
@@ -939,7 +1107,7 @@ async function consumeResumableStream({ body, interactionId, lastEventId, isAgen
             ev.error && typeof ev.error === 'object'
               ? { ...ev.error }
               : { message: ev.message || (typeof ev.error === 'string' ? ev.error : 'Interaction stream error') };
-          if (errNode.message) errNode.message = redactMsg(errNode.message, tools, attachments);
+          if (errNode.message) errNode.message = redactMsg(errNode.message, tools, attachments, envUrls);
           const codeNum = Number(errNode.code);
           const inter = ev.interaction || {};
           const isExplicitInteractionFailure =
@@ -947,7 +1115,7 @@ async function consumeResumableStream({ body, interactionId, lastEventId, isAgen
             isDone(inter.status) ||
             (Number.isFinite(codeNum) && !retryableStatus(codeNum));
           if (!currentId) {
-            throw redactError(apiError(Number.isFinite(codeNum) ? codeNum : 500, { error: errNode }), tools, attachments);
+            throw redactError(apiError(Number.isFinite(codeNum) ? codeNum : 500, { error: errNode }), tools, attachments, envUrls);
           }
           if (isExplicitInteractionFailure) {
             const failedRaw = {
@@ -960,12 +1128,12 @@ async function consumeResumableStream({ body, interactionId, lastEventId, isAgen
             terminalResult = shape(failedRaw, { isAgent: agentFlag });
             break;
           }
-          streamError = redactError(apiError(Number.isFinite(codeNum) ? codeNum : 503, { error: errNode }), tools, attachments);
+          streamError = redactError(apiError(Number.isFinite(codeNum) ? codeNum : 503, { error: errNode }), tools, attachments, envUrls);
           break;
         }
       }
     } catch (rawErr) {
-      const err = redactError(friendly(rawErr), tools, attachments);
+      const err = redactError(friendly(rawErr), tools, attachments, envUrls);
       if (!currentId) throw err;
       if (err && typeof err.httpStatus === 'number' && !retryableStatus(err.httpStatus)) throw err;
       streamError = err;
@@ -1039,8 +1207,7 @@ async function watchStream(interactionId, opts, hooks) {
 // send every byte and finalize in one go. Returns the File resource.
 async function restUpload(filePath, mime) {
   const blob = await fs.openAsBlob(filePath, { type: mime });
-  const root = new URL(API_ROOT);
-  const start = await restRequest(`${root.origin}/upload${root.pathname.replace(/\/$/, '')}/files`, {
+  const start = await restRequest(`${UPLOAD_ROOT}/files`, {
     method: 'POST',
     headers: {
       ...restHeaders(),
@@ -1132,6 +1299,75 @@ async function remove(interactionId) {
   return true;
 }
 
+// Create a remote environment sandbox before uploading files into it.
+async function createEnvironment(opts) {
+  const o = opts || {};
+  const body = {};
+  for (const k of ['sources', 'network', 'env', 'mode', 'from_environment', 'custom_config', 'system_instruction']) {
+    if (o[k] !== undefined) body[k] = o[k];
+  }
+  return call(() => {
+    const envs = sdkEnvironments();
+    if (envs && typeof envs.create === 'function') {
+      return envs.create(body);
+    }
+    return restJson(`${API_ROOT}/environments`, {
+      method: 'POST',
+      headers: restHeaders(),
+      body: JSON.stringify(body),
+    });
+  });
+}
+
+// Upload a single file or archive into an environment sandbox. REST uploads
+// require the /upload/ path prefix; sending PUT without it returns 400.
+async function uploadEnvironmentFile(envId, remotePath, buffer, opts) {
+  const o = opts || {};
+  const envName = environmentResourceName(envId);
+  const segs = normalizeRemotePath(remotePath);
+  const cleanPath = segs.join('/');
+  const encodedPath = segs.map(encodeURIComponent).join('/');
+  const payload = Buffer.isBuffer(buffer) ? buffer : Buffer.from(buffer);
+  const extract = Boolean(o.extract);
+  const hasOverwrite = o.overwrite !== undefined;
+  const overwrite = Boolean(o.overwrite);
+  const mimeType = o.mimeType || (extract ? 'application/x-tar' : 'application/octet-stream');
+
+  try {
+    return await call(async () => {
+      const envs = sdkEnvironments();
+      if (envs && envs.files && typeof envs.files.upload === 'function') {
+        return envs.files.upload({
+          environment: envName,
+          path: cleanPath,
+          file: payload,
+          mime_type: mimeType,
+          ...(extract ? { extract: true } : {}),
+          ...(hasOverwrite ? { overwrite } : {}),
+        });
+      }
+      const qs = new URLSearchParams();
+      if (extract) qs.set('extract', 'true');
+      if (hasOverwrite) qs.set('overwrite', overwrite ? 'true' : 'false');
+      const query = qs.toString();
+      return restJson(`${UPLOAD_ROOT}/${envName}/files/${encodedPath}${query ? `?${query}` : ''}`, {
+        method: 'PUT',
+        headers: {
+          'x-goog-api-key': apiKey(),
+          'Content-Type': mimeType,
+        },
+        body: payload,
+      });
+    });
+  } catch (err) {
+    if (err && (err.httpStatus === 409 || err.status === 409)) {
+      const apiMsg = err.message || 'HTTP 409';
+      err.message = `sandbox target '/${cleanPath}' already exists (${apiMsg}); pass --seed-overwrite (or --overwrite with seed) to overwrite`;
+    }
+    throw err;
+  }
+}
+
 // Download a single file or a .tar directory snapshot from a remote agent
 // sandbox via the non-deprecated Environment Files endpoint:
 // GET /v1beta/environments/{envId}/files[/{path}]?alt=media[&recursive=true].
@@ -1145,7 +1381,7 @@ async function downloadEnvironmentFiles(envId, opts) {
     const envs = sdkEnvironments();
     // @google/genai hardcodes alt=media without forwarding `recursive`
     // and requires a non-empty relative path; use REST when listing root or recursive.
-    if (envs && !recursive && cleanPath) {
+    if (envs && envs.files && typeof envs.files.download === 'function' && !recursive && cleanPath) {
       const data = await envs.files.download({ environment: envName, path: cleanPath });
       return { buffer: Buffer.isBuffer(data) ? data : Buffer.from(data), contentType: null };
     }
@@ -1165,12 +1401,19 @@ module.exports = {
   DEFAULT_MODEL,
   THINKING_LEVELS,
   ANTIGRAVITY_MODELS,
+  DEPRECATED_AGENT_MODELS,
+  MODEL_TOKEN_PRICES,
+  modelTokenPrice,
+  normalizeUsage,
+  estimateTokenCost,
   MAX_OUTPUT_TOKENS_LIMIT,
   LONG_DECODE_THRESHOLD,
   validateThinkingLevel,
   validateMaxOutputTokens,
   validateAgentModel,
   REST_BASE,
+  API_ROOT,
+  UPLOAD_ROOT,
   RPM,
   MAX_RETRIES,
   AGENT_ALIASES,
@@ -1179,6 +1422,10 @@ module.exports = {
   resolveAgent,
   isAntigravityAgent,
   environmentResourceName,
+  sdkEnvironments,
+  createEnvironment,
+  uploadEnvironmentFile,
+  buildCreateBody,
   submit,
   submitStream,
   watchStream,

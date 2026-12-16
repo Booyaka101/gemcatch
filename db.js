@@ -283,6 +283,15 @@ function kindCounts() {
     .all();
 }
 
+function usageRows() {
+  return db()
+    .prepare(
+      'SELECT id, model, agent, agent_model, status, kind, parent_id, usage FROM tasks ' +
+        'WHERE interaction_id IS NOT NULL AND usage IS NOT NULL ORDER BY created_at ASC'
+    )
+    .all();
+}
+
 function close() {
   if (_db) _db.close();
   _db = null;
@@ -306,5 +315,6 @@ module.exports = {
   agentCounts,
   billedAgentCounts,
   kindCounts,
+  usageRows,
   close,
 };

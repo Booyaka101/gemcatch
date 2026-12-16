@@ -1,6 +1,6 @@
 {
   "name": "gemcatch",
-  "version": "0.11.0",
+  "version": "0.12.0",
   "description": "Fire-and-forget CLI for Gemini's Interactions API background execution. Submit long-running research prompts, close your laptop, collect results later.",
   "main": "index.js",
   "bin": {
@@ -22,6 +22,7 @@
   },
   "scripts": {
     "test": "node test-offline.js",
+    "test:live": "node test-live-smoke.js",
     "prepublishOnly": "npm test"
   },
   "keywords": [

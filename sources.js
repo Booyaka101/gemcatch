@@ -871,7 +871,7 @@ function validateAgentAttachments(files, agent) {
               : `oversized image ('${label}' exceeds the inline base64 limit)`;
         throw fail(
           `agent '${agent}' only supports inline base64 image attachments, not ${reason}; ` +
-            'run against a Gemini model with -m (e.g. -m gemini-4-hydrogen)'
+            'use --seed for sandbox files or directories, or run against a Gemini model with -m (e.g. -m gemini-4-hydrogen)'
         );
       }
     }

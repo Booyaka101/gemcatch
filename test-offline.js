@@ -16,6 +16,7 @@ const http = require('http');
 const os = require('os');
 const fs = require('fs');
 const path = require('path');
+const zlib = require('zlib');
 const assert = require('assert');
 const { spawn } = require('child_process');
 const Database = require('better-sqlite3');
@@ -56,6 +57,8 @@ let sseResumeHits = 0;
 let deprecatedEnvHits = 0;
 const sseRequests = [];
 const envDownloadRequests = [];
+const envCreateRequests = [];
+const envUploadRequests = [];
 const interactions = new Map(); // id -> {status, pollsLeft, text, model, system, agent, deleted}
 const envFiles = new Map(); // envId -> { files?: Record<string, Buffer|string>, rawTar?: Buffer }
 // Every create body exactly as it arrived, for the byte-level snapshots.
@@ -132,6 +135,103 @@ const server = http.createServer((req, res) => {
   if (envIdx !== -1 && url.indexOf(':download', envIdx) !== -1) {
     deprecatedEnvHits += 1;
     return send(404, { error: { code: 404, message: 'deprecated environment download endpoint must never be called' } });
+  }
+
+  // Reject environment uploads missing the mandatory /upload/ prefix (matches real API 400).
+  if (req.method === 'PUT' && /^\/environments\/[^/]+\/files\//.test(url)) {
+    return send(400, { error: { code: 400, message: 'Environment file uploads require the /upload/ path prefix.' } });
+  }
+
+  // Environments API: POST /v1beta/environments
+  if (req.method === 'POST' && url === '/environments') {
+    let raw = '';
+    req.on('data', (c) => (raw += c));
+    req.on('end', () => {
+      const parsed = raw ? JSON.parse(raw) : {};
+      const envId = `env_${++envSeq}`;
+      envCreateRequests.push({ url, body: parsed, envId });
+      envFiles.set(envId, { files: {} });
+      send(200, { id: envId, status: 'active', mode: parsed.mode || 'on_demand' });
+    });
+    return;
+  }
+
+  // Environment Files upload: PUT /upload/v1beta/environments/{envId}/files/{path}?extract=...&overwrite=...
+  const envUploadMatch = /^\/upload\/environments\/([^/]+)\/files\/(.+)$/.exec(url);
+  if (req.method === 'PUT' && envUploadMatch) {
+    const envId = envUploadMatch[1];
+    const subpath = envUploadMatch[2].replace(/^\/+|\/+$/g, '');
+    const extract = query.get('extract') === 'true';
+    const overwrite = query.get('overwrite') === 'true';
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      const buf = Buffer.concat(chunks);
+      envUploadRequests.push({
+        url,
+        rawUrl: req.url,
+        envId,
+        subpath,
+        extract,
+        overwrite,
+        contentType: req.headers['content-type'] || null,
+        bytes: buf.length,
+      });
+      const box = envFiles.get(envId);
+      if (!box) return send(404, { error: { code: 404, message: `Environment ${envId} not found.` } });
+      if (!subpath) return send(400, { error: { code: 400, message: 'Target path is required.' } });
+      box.files = box.files || {};
+
+      if (extract) {
+        let tarBuf = buf;
+        if (buf.length >= 2 && buf[0] === 0x1f && buf[1] === 0x8b) {
+          tarBuf = zlib.gunzipSync(buf);
+        }
+        const tmpExtract = fs.mkdtempSync(path.join(HOME, 'mock-extract-'));
+        try {
+          const extracted = tar.extract(tarBuf, tmpExtract);
+          const pending = [];
+          for (const item of extracted) {
+            const destRel = `${subpath}/${item.path}`;
+            if (!overwrite && Object.prototype.hasOwnProperty.call(box.files, destRel)) {
+              return send(409, { error: { code: 409, message: 'file already exists' } });
+            }
+            pending.push({ destRel, data: fs.readFileSync(item.fullPath) });
+          }
+          const written = [];
+          for (const entry of pending) {
+            box.files[entry.destRel] = entry.data;
+            written.push({
+              name: path.posix.basename(entry.destRel),
+              path: entry.destRel,
+              type: 'FILE',
+              size_bytes: String(entry.data.length),
+              mime_type: 'application/octet-stream',
+            });
+          }
+          return send(200, { files: written });
+        } finally {
+          fs.rmSync(tmpExtract, { recursive: true, force: true });
+        }
+      }
+
+      if (!overwrite && Object.prototype.hasOwnProperty.call(box.files, subpath)) {
+        return send(409, { error: { code: 409, message: 'file already exists' } });
+      }
+      box.files[subpath] = buf;
+      return send(200, {
+        files: [
+          {
+            name: path.posix.basename(subpath),
+            path: subpath,
+            type: 'FILE',
+            size_bytes: String(buf.length),
+            mime_type: req.headers['content-type'] || 'application/octet-stream',
+          },
+        ],
+      });
+    });
+    return;
   }
 
   // Non-deprecated Environment Files API: GET /v1beta/environments/{envId}/files[/{subpath}]?alt=media[&recursive=true]
@@ -304,7 +404,6 @@ const server = http.createServer((req, res) => {
             const okModels = [
               'gemini-4-hydrogen',
               'gemini-4-carbon',
-              'gemini-4-argon',
               'gemini-4-neon',
               'gemini-3.8-flash',
               'gemini-3.6-flash',
@@ -358,15 +457,35 @@ const server = http.createServer((req, res) => {
       const isAg = body.agent === 'antigravity-preview-09-2026';
       let environmentId = null;
       if (body.environment) {
-        environmentId = body.environment === 'remote' ? `env_${++envSeq}` : body.environment;
-        if (!envFiles.has(environmentId)) {
-          envFiles.set(environmentId, {
-            files: {
-              'report.md': `# Sandbox Report for ${id}\nAll checks passed.\n`,
-              'out/summary.txt': `summary from ${environmentId}`,
-              'out/nested/data.json': JSON.stringify({ ok: true, id }),
-            },
-          });
+        if (typeof body.environment === 'object') {
+          assert.strictEqual(body.environment.type, 'remote', 'environment object requires type="remote"');
+          assert(Array.isArray(body.environment.sources) && body.environment.sources.length > 0, 'environment object requires sources');
+          for (const s of body.environment.sources) {
+            assert(s.target && s.target !== '/', `environment source target cannot be root /: ${s.target}`);
+            if (s.type === 'repository' && /BADREPO/.test(s.source || '')) {
+              return send(400, { error: { code: 400, message: `Repository fetch failed: ${s.source}` } });
+            }
+          }
+          environmentId = `env_${++envSeq}`;
+          const seededFiles = {};
+          for (const s of body.environment.sources) {
+            if (s.type === 'repository') {
+              const prefix = String(s.target).replace(/^\/+|\/+$/g, '');
+              seededFiles[`${prefix}/README.md`] = `# Seeded from ${s.source}\n`;
+            }
+          }
+          envFiles.set(environmentId, { files: seededFiles });
+        } else {
+          environmentId = body.environment === 'remote' ? `env_${++envSeq}` : body.environment;
+          if (!envFiles.has(environmentId)) {
+            envFiles.set(environmentId, {
+              files: {
+                'report.md': `# Sandbox Report for ${id}\nAll checks passed.\n`,
+                'out/summary.txt': `summary from ${environmentId}`,
+                'out/nested/data.json': JSON.stringify({ ok: true, id }),
+              },
+            });
+          }
         }
       }
       const contHopIndex = prevInteraction && body.continuation_token ? (prevInteraction.contHopIndex || 0) + 1 : 0;
@@ -3418,9 +3537,15 @@ async function submit(prompt, args, extra) {
     await cli(['research', 'flash 38 ok', '-m', 'gemini-3.8-flash', '--thinking-level', 'high'], { env: v09Env });
     assert.strictEqual(sentFor('flash 38 ok').json.model, 'gemini-3.8-flash');
     assert.strictEqual(validateAgentModel('gemini-4-neon', 'antigravity-preview-09-2026'), 'gemini-4-neon');
+    assert.strictEqual(
+      validateAgentModel('gemini-4-argon', 'antigravity-preview-09-2026', { quiet: true }),
+      'gemini-4-carbon',
+      'deprecated gemini-4-argon maps to gemini-4-carbon'
+    );
     assert.throws(() => validateAgentModel('gemini-9-unknown', 'antigravity-preview-09-2026'), /invalid --agent-model/);
-    assert.strictEqual(ANTIGRAVITY_MODELS.length, 7);
-    ok('v0.10.0 model matrix: xhigh restricted to hydrogen/neon, carbon/argon/3.8-flash accept low|medium|high');
+    assert.strictEqual(ANTIGRAVITY_MODELS.length, 6);
+    assert(!ANTIGRAVITY_MODELS.includes('gemini-4-argon'), 'gemini-4-argon removed from displayed choices');
+    ok('v0.10.0+ model matrix: xhigh restricted to hydrogen/neon, argon deprecated to carbon');
 
     // ---- v0.8.0 -> v0.10.0 DB migration ----
     const v080 = path.join(HOME, 'v080');
@@ -4101,7 +4226,23 @@ async function submit(prompt, args, extra) {
           }),
         };
         this.environments = {
+          create: async (body) => {
+            sdkEnvCalls.push({ op: 'create', body });
+            return { id: 'env_sdk_1', status: 'active' };
+          },
           files: {
+            upload: async ({ environment, path: p, file, mime_type, extract, overwrite }) => {
+              sdkEnvCalls.push({
+                op: 'upload',
+                environment,
+                path: p,
+                bytes: Buffer.from(file).length,
+                mime_type,
+                extract: !!extract,
+                overwrite: !!overwrite,
+              });
+              return { files: [{ name: path.posix.basename(p), path: p, type: 'FILE', size_bytes: String(Buffer.from(file).length) }] };
+            },
             download: async ({ environment, path: p }) => {
               sdkEnvCalls.push({ environment, path: p });
               return new Uint8Array(Buffer.from(`sdk-file:${environment}:${p}`, 'utf8'));
@@ -4235,9 +4376,29 @@ async function submit(prompt, args, extra) {
     assert.strictEqual(sDrop.text, 'SDK resumed final');
     assert.strictEqual(sDrop.lastEventId, 's4');
 
+    const sdkCreatedEnv = await sdk.createEnvironment({});
+    assert.strictEqual(sdkCreatedEnv.id, 'env_sdk_1');
+    const sdkUp = await sdk.uploadEnvironmentFile('env_sdk_1', '/workspace', Buffer.from('tarbytes'), {
+      extract: true,
+      overwrite: true,
+    });
+    assert.strictEqual(sdkUp.files[0].path, 'workspace');
+
     const sdkDl = await sdk.downloadEnvironmentFiles('env_99', { path: 'out/a.txt' });
     assert.strictEqual(sdkDl.buffer.toString('utf8'), 'sdk-file:environments/env_99:out/a.txt');
-    assert.deepStrictEqual(sdkEnvCalls, [{ environment: 'environments/env_99', path: 'out/a.txt' }]);
+    assert.deepStrictEqual(sdkEnvCalls, [
+      { op: 'create', body: {} },
+      {
+        op: 'upload',
+        environment: 'environments/env_sdk_1',
+        path: 'workspace',
+        bytes: 8,
+        mime_type: 'application/x-tar',
+        extract: true,
+        overwrite: true,
+      },
+      { environment: 'environments/env_99', path: 'out/a.txt' },
+    ]);
 
     // Restore: nothing after this should see the stub or the fake key.
     delete require.cache[geminiPath];
@@ -4254,7 +4415,816 @@ async function submit(prompt, args, extra) {
       env: { GEMCATCH_HOME: path.join(HOME, 'base-only'), GEMCATCH_FORCE_REST: '' },
     });
     assert(idOf(baseOnly.stdout) || JSON.parse(baseOnly.stdout).id, 'GEMCATCH_BASE_URL works without GEMCATCH_FORCE_REST');
-    ok('#3 SDK transport: submit -> poll -> completed, an upload, attachments, GEMCATCH_BASE_URL routing and a friendly() error');
+    ok('#3 SDK transport: submit -> poll -> completed, environments create/upload/download, GEMCATCH_BASE_URL routing and friendly() error');
+  }
+
+  // ========================================================================
+  // v0.12.0: Antigravity workspace seeding (--seed / --seed-path),
+  //          tar.packDirectory, /upload/ prefix, and gemini-4-argon deprecation
+  // ========================================================================
+  {
+    const seedGemini = require('./gemini');
+    const seedEnv = { GEMCATCH_HOME: path.join(HOME, 'v0120-seed'), GEMCATCH_MODEL: '' };
+
+    // ---- 1. tar.packDirectory: POSIX walk, excludes, overrides, single-file, gzip/raw, long PAX, symlinks, maxBytes ----
+    const sampleProj = path.join(HOME, 'sample-proj');
+    fs.mkdirSync(path.join(sampleProj, 'src', 'utils'), { recursive: true });
+    fs.mkdirSync(path.join(sampleProj, '.git', 'objects'), { recursive: true });
+    fs.mkdirSync(path.join(sampleProj, 'node_modules', 'pkg'), { recursive: true });
+    fs.mkdirSync(path.join(sampleProj, '.venv', 'bin'), { recursive: true });
+    fs.mkdirSync(path.join(sampleProj, '__pycache__'), { recursive: true });
+    fs.writeFileSync(path.join(sampleProj, 'README.md'), '# Sample Project\n');
+    fs.writeFileSync(path.join(sampleProj, 'src', 'index.js'), 'console.log("hi");\n');
+    fs.writeFileSync(path.join(sampleProj, 'src', 'utils', 'helper.py'), 'def ok():\n    return True\n');
+    fs.writeFileSync(path.join(sampleProj, 'src', 'utils', '__init__.py'), '');
+    fs.writeFileSync(path.join(sampleProj, '.git', 'HEAD'), 'ref: refs/heads/main\n');
+    fs.writeFileSync(path.join(sampleProj, '.git', 'objects', 'obj'), 'git');
+    fs.writeFileSync(path.join(sampleProj, 'node_modules', 'pkg', 'index.js'), 'module.exports = 1;');
+    fs.writeFileSync(path.join(sampleProj, '.venv', 'pyvenv.cfg'), 'home = /usr');
+    fs.writeFileSync(path.join(sampleProj, '__pycache__', 'mod.pyc'), 'pyc');
+
+    // Default excludes strip .git, node_modules, .venv, __pycache__; empty files survive; POSIX paths normalized.
+    const packedGz = tar.packDirectory(sampleProj);
+    assert.strictEqual(packedGz.gzip, true);
+    assert.strictEqual(packedGz.buffer[0], 0x1f);
+    assert.strictEqual(packedGz.buffer[1], 0x8b);
+    assert.deepStrictEqual(packedGz.files, ['README.md', 'src/index.js', 'src/utils/__init__.py', 'src/utils/helper.py']);
+    const ungzExtract = path.join(HOME, 'ungz-out');
+    tar.extract(zlib.gunzipSync(packedGz.buffer), ungzExtract);
+    assert.strictEqual(fs.readFileSync(path.join(ungzExtract, 'src', 'utils', 'helper.py'), 'utf8'), 'def ok():\n    return True\n');
+    assert(!fs.existsSync(path.join(ungzExtract, '.git')), '.git excluded by default');
+    assert(!fs.existsSync(path.join(ungzExtract, 'node_modules')), 'node_modules excluded by default');
+    assert(!fs.existsSync(path.join(ungzExtract, '.venv')), '.venv excluded by default');
+    assert(!fs.existsSync(path.join(ungzExtract, '__pycache__')), '__pycache__ excluded by default');
+
+    // Uncompressed .tar mode + explicit exclude override + include override + glob exclude
+    const packedRaw = tar.packDirectory(sampleProj, { gzip: false, exclude: [] });
+    assert.strictEqual(tar.isTarArchive(packedRaw.buffer), true, 'gzip:false returns raw POSIX tar');
+    assert(packedRaw.files.includes('.git/HEAD') && packedRaw.files.includes('node_modules/pkg/index.js'), 'exclude:[] overrides defaults');
+
+    const globOverride = tar.packDirectory(sampleProj, { exclude: ['*.py', 'node_modules'] });
+    assert(globOverride.files.includes('.git/HEAD'), 'explicit exclude overrides defaults');
+    assert(!globOverride.files.some((f) => f.endsWith('.py')), 'glob pattern *.py excludes matching files');
+
+    const unexcluded = tar.packDirectory(sampleProj, { include: ['.git'] });
+    assert(unexcluded.files.includes('.git/HEAD') && !unexcluded.files.includes('node_modules/pkg/index.js'), 'include un-excludes .git while keeping other defaults');
+
+    // Single-file wrapping
+    const singlePy = path.join(HOME, 'standalone.py');
+    fs.writeFileSync(singlePy, 'print(42)\n');
+    const singlePacked = tar.packDirectory(singlePy, { gzip: false });
+    assert.strictEqual(singlePacked.isFile, true);
+    assert.deepStrictEqual(singlePacked.files, ['standalone.py']);
+    const singleExDir = path.join(HOME, 'single-ex');
+    tar.extract(singlePacked.buffer, singleExDir);
+    assert.strictEqual(fs.readFileSync(path.join(singleExDir, 'standalone.py'), 'utf8'), 'print(42)\n');
+
+    // Long path (>155 prefix / >100 base) round-trips via PAX 'x' record
+    const longDir = path.join(HOME, 'long-proj');
+    const deepSub = path.join(longDir, 'a'.repeat(80), 'b'.repeat(90));
+    fs.mkdirSync(deepSub, { recursive: true });
+    fs.writeFileSync(path.join(deepSub, 'very_deep_module_name.txt'), 'deep-ok');
+    const longPacked = tar.packDirectory(longDir, { gzip: false });
+    const longOut = path.join(HOME, 'long-out');
+    tar.extract(longPacked.buffer, longOut);
+    assert.strictEqual(fs.readFileSync(path.join(longOut, 'a'.repeat(80), 'b'.repeat(90), 'very_deep_module_name.txt'), 'utf8'), 'deep-ok');
+
+    // Byte ceiling enforcement (raw & archive)
+    const bigSeedDir = path.join(HOME, 'big-seed');
+    fs.mkdirSync(bigSeedDir, { recursive: true });
+    fs.writeFileSync(path.join(bigSeedDir, 'big.txt'), 'x'.repeat(2048));
+    assert.throws(() => tar.inspectDirectory(bigSeedDir, { maxBytes: 1024 }), /exceeds maxBytes limit/);
+    assert.throws(() => tar.packDirectory(bigSeedDir, { maxBytes: 1024 }), /exceeds maxBytes limit/);
+    assert.throws(() => tar.packDirectory(path.join(HOME, 'does-not-exist-seed')), /not found/);
+    const emptySeedDir = path.join(HOME, 'empty-seed');
+    fs.mkdirSync(path.join(emptySeedDir, '.git'), { recursive: true });
+    fs.writeFileSync(path.join(emptySeedDir, '.git', 'config'), 'x');
+    assert.throws(() => tar.inspectDirectory(emptySeedDir), /no files found/);
+
+    // Symlink safety: escaping symlinks refused, excluded .venv escaping symlink ignored, safe internal symlink allowed
+    const outsideSecret = path.join(HOME, 'outside-secret.txt');
+    fs.writeFileSync(outsideSecret, 'TOP-SECRET');
+    const symProj = path.join(HOME, 'sym-proj');
+    fs.mkdirSync(path.join(symProj, '.venv', 'bin'), { recursive: true });
+    fs.writeFileSync(path.join(symProj, 'ok.txt'), 'safe');
+    let symlinksSupported = true;
+    try {
+      // Excluded .venv symlink pointing outside must be ignored cleanly (excludes checked first)
+      fs.symlinkSync(outsideSecret, path.join(symProj, '.venv', 'bin', 'python'));
+      // Safe internal symlink
+      fs.symlinkSync(path.join(symProj, 'ok.txt'), path.join(symProj, 'alias.txt'));
+    } catch (err) {
+      if (err && (err.code === 'EPERM' || err.code === 'EACCES')) symlinksSupported = false;
+      else throw err;
+    }
+    if (symlinksSupported) {
+      const safeSymPack = tar.packDirectory(symProj, { gzip: false });
+      assert.deepStrictEqual(safeSymPack.files, ['alias.txt', 'ok.txt']);
+      fs.symlinkSync(outsideSecret, path.join(symProj, 'leak.txt'));
+      assert.throws(() => tar.inspectDirectory(symProj), /refusing escaping symlink/);
+      assert.throws(() => tar.packDirectory(symProj), /refusing escaping symlink/);
+      fs.rmSync(path.join(symProj, 'leak.txt'), { force: true });
+      fs.symlinkSync(path.join(HOME, 'nonexistent-target'), path.join(symProj, 'broken.txt'));
+      assert.throws(() => tar.inspectDirectory(symProj), /refusing (?:escaping|broken or cyclic) symlink/);
+    } else if (process.platform === 'win32') {
+      // Unprivileged Windows supports NTFS directory junctions without Admin/Dev Mode.
+      const juncOut = path.join(HOME, 'junc-outside');
+      const juncProj = path.join(HOME, 'junc-proj');
+      const juncSub = path.join(juncProj, 'sub');
+      fs.mkdirSync(juncOut, { recursive: true });
+      fs.writeFileSync(path.join(juncOut, 'secret.txt'), 'secret');
+      fs.mkdirSync(path.join(juncProj, '.venv'), { recursive: true });
+      fs.mkdirSync(juncSub, { recursive: true });
+      fs.writeFileSync(path.join(juncSub, 'ok.txt'), 'ok');
+      fs.symlinkSync(juncOut, path.join(juncProj, '.venv', 'ignored-link'), 'junction');
+      fs.symlinkSync(juncSub, path.join(juncProj, 'alias-sub'), 'junction');
+      const safeJunc = tar.packDirectory(juncProj, { gzip: false });
+      assert.deepStrictEqual(safeJunc.files, ['alias-sub/ok.txt', 'sub/ok.txt']);
+      fs.symlinkSync(juncOut, path.join(juncProj, 'escape-dir'), 'junction');
+      assert.throws(() => tar.inspectDirectory(juncProj), /refusing escaping symlink/);
+      fs.rmSync(path.join(juncProj, 'escape-dir'), { force: true });
+      fs.symlinkSync(juncProj, path.join(juncSub, 'loop'), 'junction');
+      assert.throws(() => tar.inspectDirectory(juncProj), /refusing cyclic directory symlink/);
+    } else {
+      console.log('  note  symlink creation skipped (unprivileged environment)');
+    }
+    ok('tar.packDirectory & inspectDirectory: POSIX paths, excludes/overrides, single-file, PAX long paths, size bounds, symlinks');
+
+    // ---- 2. gemini.js Environments REST /upload/ URL construction & buildCreateBody ----
+    const savedBase = process.env.GEMCATCH_BASE_URL;
+    const savedForce = process.env.GEMCATCH_FORCE_REST;
+    const savedKey = process.env.GEMINI_API_KEY;
+    const apiRootExpected = `http://127.0.0.1:${server.address().port}`;
+    assert.strictEqual(seedGemini.API_ROOT, 'https://generativelanguage.googleapis.com/v1beta', 'default API_ROOT matches v1beta');
+    assert.strictEqual(
+      seedGemini.UPLOAD_ROOT,
+      'https://generativelanguage.googleapis.com/upload/v1beta',
+      'default UPLOAD_ROOT carries mandatory /upload/ prefix'
+    );
+    const repoBody = seedGemini.buildCreateBody('Inspect repo', {
+      agent: 'antigravity-preview-09-2026',
+      environment: {
+        type: 'remote',
+        sources: [{ type: 'repository', source: 'https://github.com/octocat/Spoon-Knife', target: '/workspace/spoon' }],
+      },
+    });
+    assert.deepStrictEqual(repoBody.environment, {
+      type: 'remote',
+      sources: [{ type: 'repository', source: 'https://github.com/octocat/Spoon-Knife', target: '/workspace/spoon' }],
+    });
+    assert.throws(
+      () =>
+        seedGemini.buildCreateBody('bad target', {
+          agent: 'antigravity-preview-09-2026',
+          environment: { type: 'remote', sources: [{ type: 'repository', source: 'https://github.com/octocat/Spoon-Knife', target: '/' }] },
+        }),
+      /cannot be root/
+    );
+    // Test direct REST createEnvironment + uploadEnvironmentFile against mock server
+    process.env.GEMCATCH_BASE_URL = `${apiRootExpected}/interactions`;
+    process.env.GEMCATCH_FORCE_REST = '1';
+    process.env.GEMINI_API_KEY = 'TEST_KEY';
+    const seedGeminiPath = require.resolve('./gemini');
+    delete require.cache[seedGeminiPath];
+    const restGem = require('./gemini');
+    assert.strictEqual(restGem.UPLOAD_ROOT, `${apiRootExpected}/upload`);
+    const createdEnv = await restGem.createEnvironment({});
+    assert(createdEnv.id && /^env_/.test(createdEnv.id));
+    const upRes = await restGem.uploadEnvironmentFile(createdEnv.id, '/workspace/sub dir', singlePacked.buffer, {
+      extract: true,
+      overwrite: true,
+    });
+    assert.strictEqual(upRes.files[0].path, 'workspace/sub dir/standalone.py');
+    const lastUp = envUploadRequests[envUploadRequests.length - 1];
+    assert.strictEqual(
+      lastUp.rawUrl,
+      `/upload/environments/${createdEnv.id}/files/workspace/sub%20dir?extract=true&overwrite=true`,
+      'REST upload uses /upload/ prefix, encoded path segments, and extract/overwrite flags'
+    );
+    delete require.cache[seedGeminiPath];
+    if (savedBase === undefined) delete process.env.GEMCATCH_BASE_URL;
+    else process.env.GEMCATCH_BASE_URL = savedBase;
+    if (savedForce === undefined) delete process.env.GEMCATCH_FORCE_REST;
+    else process.env.GEMCATCH_FORCE_REST = savedForce;
+    if (savedKey === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = savedKey;
+    ok('gemini.js Environments REST /upload/ URL construction and buildCreateBody repo validation verified');
+
+    // ---- 3. CLI upfront validation errors (BEFORE spend prompt, creating, or uploading) ----
+    const createsBeforeBad = envCreateRequests.length;
+    const uploadsBeforeBad = envUploadRequests.length;
+    const seedBadErrs = [
+      [['research', 'p', '--seed', sampleProj], /--seed applies to --agent antigravity/],
+      [['research', 'p', '--seed-path', '/workspace/app'], /--seed-path applies to --agent antigravity/],
+      [['research', 'p', '-a', 'deep-research', '--seed', sampleProj], /--seed applies to antigravity agents/],
+      [['research', 'p', '-a', 'antigravity', '--seed-path', '/workspace/app'], /--seed-path requires --seed/],
+      [['research', 'p', '-a', 'antigravity', '--seed-exclude', 'dist'], /--seed-exclude requires --seed/],
+      [['research', 'p', '-a', 'antigravity', '--seed', 'https://github.com/org/repo', '--seed-exclude', 'dist'], /--seed-exclude applies to local paths/],
+      [['research', 'p', '-a', 'antigravity', '--seed', sampleProj, '--env', 'none'], /cannot be used with --env none/],
+      [['research', 'p', '-a', 'antigravity', '--seed', sampleProj, '--seed-path', '/'], /safe sandbox subdirectory/],
+      [['research', 'p', '-a', 'antigravity', '--seed', sampleProj, '--seed-path', '../escape'], /safe sandbox subdirectory/],
+      [['research', 'p', '-a', 'antigravity', '--seed', 'http://github.com/org/repo'], /only local paths and https:\/\/ git URLs/],
+      [['research', 'p', '-a', 'antigravity', '--seed', 'git@github.com:org/repo.git'], /only local paths and https:\/\/ git URLs/],
+      [['research', 'p', '-a', 'antigravity', '--seed', 'https://github.com/org/repo', '--env', 'env_existing_1'], /git repository URL cannot be combined with an existing --env/],
+      [['research', 'p', '-a', 'antigravity', '--seed', path.join(HOME, 'no-such-dir')], /seed path not found/],
+      [['research', 'p', '-a', 'antigravity', '--seed', emptySeedDir], /no files found to pack/],
+    ];
+    for (const [args, re] of seedBadErrs) {
+      // Deliberately omit --yes to prove validation fires BEFORE spend confirmation!
+      const bad = await failOf(args, { env: seedEnv });
+      assert(re.test(bad.stderr), `${args.join(' ')}: ${bad.stderr}`);
+      assert(!/stdin is not a TTY/.test(bad.stderr), `must fail before spend guard: ${bad.stderr}`);
+    }
+    const maxBoundErr = await failOf(
+      ['research', 'p', '-a', 'antigravity', '--seed', bigSeedDir],
+      { env: { ...seedEnv, GEMCATCH_SEED_MAX_BYTES: '1024' } }
+    );
+    assert(/exceeds maxBytes limit/.test(maxBoundErr.stderr), maxBoundErr.stderr);
+    assert(!/stdin is not a TTY/.test(maxBoundErr.stderr), 'size limit fails before spend prompt');
+    assert.strictEqual(envCreateRequests.length, createsBeforeBad, 'upfront errors create zero environments');
+    assert.strictEqual(envUploadRequests.length, uploadsBeforeBad, 'upfront errors upload zero archives');
+    assert.strictEqual(taskCount(seedEnv.GEMCATCH_HOME), 0, 'upfront errors write zero SQLite rows');
+    ok('CLI --seed validation rejects bad agent, --env none, repo+--env <id>, bad paths, and bounds before spend');
+
+    // ---- 4. --dry-run preview & declined spend confirmation ----
+    const dryLocal = await out(
+      ['research', 'inspect', '-a', 'antigravity', '--seed', sampleProj, '--seed-path', '/workspace/app', '--dry-run'],
+      { env: seedEnv }
+    );
+    assert(/Seed: .*sample-proj -> \/workspace\/app \(4 files, /.test(dryLocal), dryLocal);
+    assert(/Nothing submitted \(--dry-run\)/.test(dryLocal), dryLocal);
+
+    const dryLocalJson = JSON.parse(
+      await out(['research', 'inspect', '-a', 'antigravity', '--seed', sampleProj, '--dry-run', '--json'], { env: seedEnv })
+    );
+    assert.deepStrictEqual(dryLocalJson.seed, {
+      type: 'local',
+      source: sampleProj,
+      target: '/workspace',
+      file_count: 4,
+      bytes: dryLocalJson.seed.bytes,
+    });
+    assert(dryLocalJson.seed.bytes > 0);
+
+    const dryRepo = await out(
+      [
+        'research',
+        'inspect repo',
+        '-a',
+        'antigravity',
+        '--seed',
+        'https://x-oauth-basic:SUPERSECRETTOKEN99@github.com/octocat/Spoon-Knife',
+        '--dry-run',
+      ],
+      { env: seedEnv }
+    );
+    assert(!dryRepo.includes('SUPERSECRETTOKEN99'), `dry-run must mask URL credentials: ${dryRepo}`);
+    assert(/Seed: https:\/\/\*\*\*:\*\*\*@github\.com\/octocat\/Spoon-Knife -> \/workspace \(git repository\)/.test(dryRepo), dryRepo);
+
+    // Declined interactive spend confirmation prints Seed preview and creates/uploads nothing
+    const declinedSeed = await failOf(
+      ['research', 'decline seed', '-a', 'antigravity', '--seed', sampleProj],
+      { env: { ...seedEnv, GEMCATCH_ASSUME_TTY: '1' }, stdin: 'n\n' }
+    );
+    assert(/Seed: .*sample-proj -> \/workspace \(4 files, /.test(declinedSeed.stderr), declinedSeed.stderr);
+    assert(/Nothing submitted/.test(declinedSeed.stderr), declinedSeed.stderr);
+    assert.strictEqual(envCreateRequests.length, createsBeforeBad, '--dry-run and declined submit create zero environments');
+    assert.strictEqual(envUploadRequests.length, uploadsBeforeBad, '--dry-run and declined submit upload zero archives');
+    assert.strictEqual(taskCount(seedEnv.GEMCATCH_HOME), 0, '--dry-run and declined submit write zero rows');
+    ok('--dry-run and spend confirmation display file count/size or masked repo URL without creating/uploading');
+
+    // ---- 5. Worked example E2E: local --seed -> environments.create -> upload extract=true -> interactions.create -> artifacts ----
+    const createsBeforeWorked = envCreateRequests.length;
+    const uploadsBeforeWorked = envUploadRequests.length;
+    const workedRes = await cli(
+      ['research', 'Find flaky tests and write fixes', '--agent', 'antigravity', '--seed', sampleProj, '--yes'],
+      { env: seedEnv }
+    );
+    const workedId = idOf(workedRes.stdout);
+    assert(workedId, `expected task id: ${workedRes.stdout}`);
+    assert(/Creating remote sandbox environment/.test(workedRes.stderr), workedRes.stderr);
+    assert(/Seeding 4 file\(s\)/.test(workedRes.stderr), workedRes.stderr);
+    assert.strictEqual(envCreateRequests.length, createsBeforeWorked + 1, 'creates one remote environment');
+    assert.strictEqual(envUploadRequests.length, uploadsBeforeWorked + 1, 'uploads one archive');
+    const workedEnvId = envCreateRequests[envCreateRequests.length - 1].envId;
+    const workedUpload = envUploadRequests[envUploadRequests.length - 1];
+    assert.strictEqual(workedUpload.envId, workedEnvId);
+    assert.strictEqual(workedUpload.subpath, 'workspace');
+    assert.strictEqual(workedUpload.extract, true);
+    assert.strictEqual(workedUpload.overwrite, true);
+    const workedSent = sentFor('Find flaky tests and write fixes').json;
+    assert.strictEqual(workedSent.agent, 'antigravity-preview-09-2026');
+    assert.strictEqual(workedSent.environment, workedEnvId);
+    const workedRow = qget(seedEnv.GEMCATCH_HOME, 'SELECT environment_id FROM tasks WHERE id = ?', workedId);
+    assert.strictEqual(workedRow.environment_id, workedEnvId, 'environment_id persisted in SQLite');
+
+    // Pair with `gemcatch artifacts <id>` to prove seeded workspace files round-trip out
+    const workedArtifactsDir = path.join(HOME, 'worked-artifacts');
+    const workedArt = JSON.parse(
+      await out(['artifacts', workedId, '--path', 'workspace', '--recursive', '--out', workedArtifactsDir, '--json'], { env: seedEnv })
+    );
+    assert.strictEqual(workedArt.environment_id, workedEnvId);
+    assert.strictEqual(
+      fs.readFileSync(path.join(workedArtifactsDir, 'workspace', 'src', 'utils', 'helper.py'), 'utf8'),
+      'def ok():\n    return True\n'
+    );
+    assert(!fs.existsSync(path.join(workedArtifactsDir, 'workspace', '.git')), 'excluded .git never entered sandbox');
+    ok('worked example: --seed -> environments.create -> upload extract=true -> submit -> artifacts round-trip verified');
+
+    // ---- 6. Seeding into existing --env <id> (skips environments.create!) + single file + custom --seed-path ----
+    const createsBeforeReuse = envCreateRequests.length;
+    const reuseRes = await cli(
+      [
+        'research',
+        'Run with extra helper file',
+        '--agent',
+        'antigravity',
+        '--env',
+        workedEnvId,
+        '--seed',
+        singlePy,
+        '--seed-path',
+        '/workspace/extras',
+        '--yes',
+      ],
+      { env: seedEnv }
+    );
+    const reuseId = idOf(reuseRes.stdout);
+    assert.strictEqual(envCreateRequests.length, createsBeforeReuse, 'existing --env <id> must NOT call environments:create');
+    const reuseUpload = envUploadRequests[envUploadRequests.length - 1];
+    assert.strictEqual(reuseUpload.envId, workedEnvId);
+    assert.strictEqual(reuseUpload.subpath, 'workspace/extras');
+    assert.strictEqual(reuseUpload.extract, true);
+    assert.strictEqual(sentFor('Run with extra helper file').json.environment, workedEnvId);
+    assert.strictEqual(qget(seedEnv.GEMCATCH_HOME, 'SELECT environment_id FROM tasks WHERE id = ?', reuseId).environment_id, workedEnvId);
+    const extraArt = path.join(HOME, 'extra-artifacts');
+    await out(['artifacts', reuseId, '--path', 'workspace/extras', '--recursive', '--out', extraArt], { env: seedEnv });
+    assert.strictEqual(fs.readFileSync(path.join(extraArt, 'workspace', 'extras', 'standalone.py'), 'utf8'), 'print(42)\n');
+    ok('seeding single file into existing --env <id> skips environments.create and extracts into --seed-path');
+
+    // ---- 7. Git repository URL seeding + error credential redaction ----
+    const createsBeforeRepo = envCreateRequests.length;
+    const uploadsBeforeRepo = envUploadRequests.length;
+    const repoRun = JSON.parse(
+      await out(
+        [
+          'research',
+          'Audit repository',
+          '--agent',
+          'antigravity',
+          '--seed',
+          'https://github.com/octocat/Spoon-Knife',
+          '--seed-path',
+          '/workspace/spoon',
+          '--yes',
+          '--json',
+        ],
+        { env: seedEnv }
+      )
+    );
+    assert.strictEqual(envCreateRequests.length, createsBeforeRepo, 'repo URL seeding uses interaction environment config directly');
+    assert.strictEqual(envUploadRequests.length, uploadsBeforeRepo, 'repo URL seeding performs zero archive uploads');
+    const repoSent = sentFor('Audit repository').json;
+    assert.deepStrictEqual(repoSent.environment, {
+      type: 'remote',
+      sources: [{ type: 'repository', source: 'https://github.com/octocat/Spoon-Knife', target: '/workspace/spoon' }],
+    });
+    assert(repoRun.environment_id && /^env_/.test(repoRun.environment_id), 'repo run persists server environment_id');
+
+    const badCredRepo = await failOf(
+      [
+        'research',
+        'failing repo',
+        '--agent',
+        'antigravity',
+        '--seed',
+        'https://x-oauth-basic:SUPERSECRETTOKEN99@github.com/octocat/BADREPO',
+        '--yes',
+      ],
+      { env: seedEnv }
+    );
+    assert(!badCredRepo.stderr.includes('SUPERSECRETTOKEN99'), `error must mask repo URL secret: ${badCredRepo.stderr}`);
+    ok('git repository --seed builds environment.sources repository payload and scrubs credentials on errors');
+
+    // ---- 8. gemini-4-argon deprecation notice & mapping to gemini-4-carbon (research + legacy DB followup) ----
+    const argonRun = await cli(
+      ['research', 'argon compat run', '-a', 'antigravity', '--agent-model', 'gemini-4-argon', '--yes'],
+      { env: seedEnv }
+    );
+    const argonId = idOf(argonRun.stdout);
+    const notices = argonRun.stderr.match(/deprecated on 2026-12-15.*gemini-4-carbon/g) || [];
+    assert.strictEqual(notices.length, 1, `expected exactly one stderr deprecation notice: ${argonRun.stderr}`);
+    assert.strictEqual(sentFor('argon compat run').json.agent_config.model, 'gemini-4-carbon');
+    assert.strictEqual(qget(seedEnv.GEMCATCH_HOME, 'SELECT agent_model FROM tasks WHERE id = ?', argonId).agent_model, 'gemini-4-carbon');
+    await out(['watch', argonId], { env: seedEnv });
+
+    // Legacy row with stored 'gemini-4-argon' follows up cleanly as 'gemini-4-carbon'
+    const adb = new Database(path.join(seedEnv.GEMCATCH_HOME, 'tasks.db'));
+    adb.prepare("UPDATE tasks SET agent_model = 'gemini-4-argon' WHERE id = ?").run(argonId);
+    adb.close();
+    const argonFu = await cli(['followup', argonId, 'follow up legacy argon', '--yes'], { env: seedEnv });
+    assert(/deprecated on 2026-12-15.*gemini-4-carbon/.test(argonFu.stderr), argonFu.stderr);
+    assert.strictEqual(sentFor('follow up legacy argon').json.agent_config.model, 'gemini-4-carbon');
+
+    // batch + followup with --seed
+    const batchBeforeCreates = envCreateRequests.length;
+    await cli(
+      ['batch', '-', '-a', 'antigravity', '--seed', sampleProj, '--yes'],
+      { env: seedEnv, stdin: 'seed batch one\nseed batch two\n' }
+    );
+    assert.strictEqual(envCreateRequests.length, batchBeforeCreates + 2, 'batch with --env remote creates isolated sandbox per prompt');
+    assert.notStrictEqual(
+      sentFor('seed batch one').json.environment,
+      sentFor('seed batch two').json.environment,
+      'batch prompts receive separate seeded sandboxes'
+    );
+    const fuBeforeCreates = envCreateRequests.length;
+    await cli(
+      ['followup', argonId, 'follow up with extra file', '--seed', singlePy, '--seed-path', '/workspace/fu', '--yes'],
+      { env: seedEnv }
+    );
+    assert.strictEqual(envCreateRequests.length, fuBeforeCreates, 'followup with --seed uploads directly into parent sandbox');
+    assert.strictEqual(envUploadRequests[envUploadRequests.length - 1].subpath, 'workspace/fu');
+
+    // --seed-exclude appends globs onto DEFAULT_EXCLUDES
+    const exDryJson = JSON.parse(
+      await out(
+        ['research', 'ex', '-a', 'antigravity', '--seed', sampleProj, '--seed-exclude', '*.py', '--dry-run', '--json'],
+        { env: seedEnv }
+      )
+    );
+    assert.strictEqual(exDryJson.seed.file_count, 2, '--seed-exclude appends onto DEFAULT_EXCLUDES');
+    ok('gemini-4-argon deprecation mapping, batch --seed, followup --seed, and --seed-exclude verified end-to-end');
+  }
+
+  // ========================================================================
+  // v0.12.0 Stage 2: .gitignore packing, --seed-overwrite / 409, gemcatch seed,
+  //                  stats token spend, export continuation rollups, test:live
+  // ========================================================================
+  {
+    const s2Env = { GEMCATCH_HOME: path.join(HOME, 'v0120-stage2'), GEMCATCH_MODEL: '' };
+
+    // ---- (a) tar.js .gitignore filtering & default gitignore:false ----
+    const giProj = path.join(HOME, 'gi-proj');
+    fs.mkdirSync(path.join(giProj, 'dist'), { recursive: true });
+    fs.mkdirSync(path.join(giProj, 'sub', 'deep'), { recursive: true });
+    fs.writeFileSync(
+      path.join(giProj, '.gitignore'),
+      [
+        '# comment line',
+        '',
+        '*.log',
+        '!keep.log',
+        'dist/',
+        '/top.log',
+        '**/*.tmp',
+        '\\#hashfile.txt',
+        '\\!bangfile.txt',
+        'trail\\ ',
+        '   ',
+      ].join('\n')
+    );
+    fs.writeFileSync(path.join(giProj, 'sub', '.gitignore'), '!sub-keep.log\nlocal-only.txt\n');
+    fs.writeFileSync(path.join(giProj, 'app.js'), 'console.log(1);\n');
+    fs.writeFileSync(path.join(giProj, 'keep.log'), 'keep\n');
+    fs.writeFileSync(path.join(giProj, 'drop.log'), 'drop\n');
+    fs.writeFileSync(path.join(giProj, 'top.log'), 'root only\n');
+    fs.writeFileSync(path.join(giProj, 'dist', 'bundle.js'), 'bundle\n');
+    fs.writeFileSync(path.join(giProj, 'a.tmp'), 'tmp1\n');
+    fs.writeFileSync(path.join(giProj, 'sub', 'deep', 'b.tmp'), 'tmp2\n');
+    fs.writeFileSync(path.join(giProj, '#hashfile.txt'), 'hash\n');
+    fs.writeFileSync(path.join(giProj, '!bangfile.txt'), 'bang\n');
+    fs.writeFileSync(path.join(giProj, 'sub', 'top.log'), 'sub top\n');
+    fs.writeFileSync(path.join(giProj, 'sub', 'sub-keep.log'), 'sub keep\n');
+    fs.writeFileSync(path.join(giProj, 'sub', 'local-only.txt'), 'local\n');
+    fs.writeFileSync(path.join(giProj, 'sub', 'ok.txt'), 'ok\n');
+
+    // Note: trailing escaped space file only on platforms allowing trailing space filenames cleanly (non-win32)
+    if (process.platform !== 'win32') {
+      fs.writeFileSync(path.join(giProj, 'trail '), 'trail\n');
+    }
+
+    // Default gitignore: false preserves ignored files
+    const giOff = tar.inspectDirectory(giProj);
+    assert(giOff.files.includes('drop.log'), 'gitignore:false default keeps drop.log');
+    assert(giOff.files.includes('dist/bundle.js'), 'gitignore:false default keeps dist/bundle.js');
+    assert(giOff.files.includes('sub/deep/b.tmp'), 'gitignore:false default keeps **/*.tmp');
+
+    // gitignore: true applies nested .gitignore, comments, escaping, dist/, /top.log, **/*.tmp, !keep.log
+    const giOn = tar.packDirectory(giProj, { gitignore: true, gzip: false });
+    assert(giOn.files.includes('.gitignore'), '.gitignore itself is kept');
+    assert(giOn.files.includes('app.js'));
+    assert(giOn.files.includes('keep.log'), '!keep.log negation re-includes keep.log');
+    assert(!giOn.files.includes('drop.log'), '*.log ignores drop.log');
+    assert(!giOn.files.includes('top.log'), '/top.log ignores root top.log');
+    assert(!giOn.files.includes('dist/bundle.js'), 'dist/ ignores dist directory');
+    assert(!giOn.files.includes('a.tmp') && !giOn.files.includes('sub/deep/b.tmp'), '**/*.tmp ignores nested tmp files');
+    assert(!giOn.files.includes('#hashfile.txt'), '\\# escapes leading comment character');
+    assert(!giOn.files.includes('!bangfile.txt'), '\\! escapes leading negation character');
+    assert(giOn.files.includes('sub/sub-keep.log'), 'nested .gitignore !sub-keep.log overrides parent *.log');
+    assert(!giOn.files.includes('sub/local-only.txt'), 'nested .gitignore local-only.txt ignored');
+    assert(giOn.files.includes('sub/ok.txt'));
+    if (process.platform !== 'win32') {
+      assert(!giOn.files.includes('trail '), 'escaped trailing space pattern matches file');
+    }
+
+    // /top.log anchored rule ignores root top.log while keeping sub/top.log
+    const topProj = path.join(HOME, 'gi-top-only');
+    fs.mkdirSync(path.join(topProj, 'sub'), { recursive: true });
+    fs.writeFileSync(path.join(topProj, '.gitignore'), '/top.log\n');
+    fs.writeFileSync(path.join(topProj, 'top.log'), 'root\n');
+    fs.writeFileSync(path.join(topProj, 'sub', 'top.log'), 'sub\n');
+    const topRes = tar.inspectDirectory(topProj, { gitignore: true });
+    assert(!topRes.files.includes('top.log'), '/top.log ignores root top.log');
+    assert(topRes.files.includes('sub/top.log'), '/top.log does not ignore sub/top.log');
+
+    // dist/ must NOT ignore a regular file named dist
+    const distFileProj = path.join(HOME, 'gi-dist-file');
+    fs.mkdirSync(distFileProj, { recursive: true });
+    fs.writeFileSync(path.join(distFileProj, '.gitignore'), 'dist/\n');
+    fs.writeFileSync(path.join(distFileProj, 'dist'), 'regular file named dist\n');
+    const distFileRes = tar.inspectDirectory(distFileProj, { gitignore: true });
+    assert(distFileRes.files.includes('dist'), 'dist/ directory rule does not ignore regular file named dist');
+    ok('tar.js .gitignore: nested rules, comments, escaping, dist/, /top.log, **/*.tmp, !negation, and default gitignore:false');
+
+    // ---- (b) --seed-gitignore & --no-seed-overwrite / --seed-overwrite validation, --dry-run, 409 vs overwrite ----
+    const giBadErrs = [
+      [['research', 'p', '--seed-gitignore'], /--seed-gitignore applies to --agent antigravity/],
+      [['research', 'p', '--no-seed-overwrite'], /--seed-overwrite \/ --no-seed-overwrite applies to --agent antigravity/],
+      [['research', 'p', '--seed-overwrite'], /--seed-overwrite \/ --no-seed-overwrite applies to --agent antigravity/],
+      [['research', 'p', '-a', 'deep-research', '--seed-gitignore'], /--seed-gitignore applies to antigravity/],
+      [['research', 'p', '-a', 'deep-research', '--no-seed-overwrite'], /--seed-overwrite \/ --no-seed-overwrite applies to antigravity/],
+      [['research', 'p', '-a', 'antigravity', '--seed-gitignore'], /--seed-gitignore requires --seed/],
+      [['research', 'p', '-a', 'antigravity', '--no-seed-overwrite'], /--seed-overwrite \/ --no-seed-overwrite requires --seed/],
+      [['research', 'p', '-a', 'antigravity', '--seed', 'https://github.com/org/repo', '--seed-gitignore'], /--seed-gitignore applies to local paths/],
+      [['research', 'p', '-a', 'antigravity', '--seed', 'https://github.com/org/repo', '--no-seed-overwrite'], /--seed-overwrite \/ --no-seed-overwrite applies to local paths/],
+    ];
+    for (const [args, re] of giBadErrs) {
+      const bad = await failOf(args, { env: s2Env });
+      assert(re.test(bad.stderr), `${args.join(' ')}: ${bad.stderr}`);
+    }
+
+    const dryGiHuman = await out(
+      ['research', 'gi dry', '-a', 'antigravity', '--seed', giProj, '--seed-gitignore', '--no-seed-overwrite', '--dry-run'],
+      { env: s2Env }
+    );
+    assert(/\.gitignore, no-overwrite/.test(dryGiHuman), `expected .gitignore, no-overwrite in dry-run: ${dryGiHuman}`);
+    const dryGiJson = JSON.parse(
+      await out(
+        ['research', 'gi dry', '-a', 'antigravity', '--seed', giProj, '--seed-gitignore', '--no-seed-overwrite', '--dry-run', '--json'],
+        { env: s2Env }
+      )
+    );
+    assert.strictEqual(dryGiJson.seed.gitignore, true);
+    assert.strictEqual(dryGiJson.seed.overwrite, false);
+    assert.strictEqual(dryGiJson.seed.file_count, giOn.fileCount);
+
+    // Seed initial environment with --seed-gitignore, then test 409 Conflict vs overwrite success
+    const giRun = await cli(
+      ['research', 'seed with gitignore', '-a', 'antigravity', '--seed', giProj, '--seed-gitignore', '--yes'],
+      { env: s2Env }
+    );
+    const giTaskId = idOf(giRun.stdout);
+    const giEnvId = qget(s2Env.GEMCATCH_HOME, 'SELECT environment_id FROM tasks WHERE id = ?', giTaskId).environment_id;
+    assert(giEnvId, 'seeded task has environment_id');
+    assert(Object.prototype.hasOwnProperty.call(envFiles.get(giEnvId).files, 'workspace/keep.log'), 'negated file uploaded');
+    assert(!Object.prototype.hasOwnProperty.call(envFiles.get(giEnvId).files, 'workspace/drop.log'), 'gitignored file excluded');
+
+    // Re-seeding same file into existing --env with --no-seed-overwrite hits 409 Conflict
+    const conflictRun = await failOf(
+      ['research', 'conflict test', '-a', 'antigravity', '--env', giEnvId, '--seed', path.join(giProj, 'app.js'), '--no-seed-overwrite', '--yes'],
+      { env: s2Env }
+    );
+    assert(/409|already exists/i.test(conflictRun.stderr), `expected 409 conflict: ${conflictRun.stderr}`);
+
+    // Re-seeding with --seed-overwrite updates the file cleanly
+    fs.writeFileSync(path.join(giProj, 'app.js'), 'console.log(2);\n');
+    await cli(
+      ['research', 'overwrite test', '-a', 'antigravity', '--env', giEnvId, '--seed', path.join(giProj, 'app.js'), '--seed-overwrite', '--yes'],
+      { env: s2Env }
+    );
+    assert.strictEqual(envFiles.get(giEnvId).files['workspace/app.js'].toString('utf8'), 'console.log(2);\n');
+    ok('--seed-gitignore and --no-seed-overwrite / --seed-overwrite validation, dry-run, 409 Conflict, and overwrite verified');
+
+    // ---- (c) gemcatch seed <task-id|env-id|environments/env-id> <source> ----
+    const seedExtraDir = path.join(HOME, 'seed-cmd-dir');
+    fs.mkdirSync(seedExtraDir, { recursive: true });
+    fs.writeFileSync(path.join(seedExtraDir, '.gitignore'), '*.bak\n');
+    fs.writeFileSync(path.join(seedExtraDir, 'data.json'), '{"v":1}\n');
+    fs.writeFileSync(path.join(seedExtraDir, 'skip.bak'), 'backup\n');
+    fs.writeFileSync(path.join(seedExtraDir, 'skip.log'), 'log\n');
+
+    // Dry-run JSON by task-id
+    const seedDryJson = JSON.parse(
+      await out(
+        ['seed', giTaskId, seedExtraDir, '--path', '/workspace/cmd', '--exclude', '*.log', '--gitignore', '--no-overwrite', '--dry-run', '--json'],
+        { env: s2Env }
+      )
+    );
+    assert.strictEqual(seedDryJson.environment_id, giEnvId);
+    assert.strictEqual(seedDryJson.task_id, giTaskId);
+    assert.strictEqual(seedDryJson.target, '/workspace/cmd');
+    assert.strictEqual(seedDryJson.file_count, 2); // .gitignore + data.json
+    assert.strictEqual(seedDryJson.overwrite, false);
+    assert.strictEqual(seedDryJson.gitignore, true);
+    assert.strictEqual(seedDryJson.dry_run, true);
+
+    // Upload via task-id with --no-overwrite (first succeeds)
+    const seedOk1 = JSON.parse(
+      await out(
+        ['seed', giTaskId, seedExtraDir, '--path', '/workspace/cmd', '--exclude', '*.log', '--gitignore', '--no-overwrite', '--json'],
+        { env: s2Env }
+      )
+    );
+    assert.strictEqual(seedOk1.environment_id, giEnvId);
+    assert.strictEqual(seedOk1.file_count, 2);
+    assert.strictEqual(envFiles.get(giEnvId).files['workspace/cmd/data.json'].toString('utf8'), '{"v":1}\n');
+    assert(!Object.prototype.hasOwnProperty.call(envFiles.get(giEnvId).files, 'workspace/cmd/skip.bak'));
+    assert(!Object.prototype.hasOwnProperty.call(envFiles.get(giEnvId).files, 'workspace/cmd/skip.log'));
+
+    // Second upload to same target with --no-overwrite fails with 409 Conflict
+    const seedConflict = await failOf(
+      ['seed', giTaskId, seedExtraDir, '--path', '/workspace/cmd', '--exclude', '*.log', '--gitignore', '--no-overwrite'],
+      { env: s2Env }
+    );
+    assert(/409|already exists/i.test(seedConflict.stderr), seedConflict.stderr);
+
+    // Upload via raw env-id and environments/env-id
+    fs.writeFileSync(path.join(seedExtraDir, 'data.json'), '{"v":2}\n');
+    const seedByEnv = JSON.parse(
+      await out(['seed', giEnvId, path.join(seedExtraDir, 'data.json'), '--path', '/workspace/cmd', '--json'], { env: s2Env })
+    );
+    assert.strictEqual(seedByEnv.environment_id, giEnvId);
+    assert.strictEqual(seedByEnv.task_id, undefined);
+    assert.strictEqual(envFiles.get(giEnvId).files['workspace/cmd/data.json'].toString('utf8'), '{"v":2}\n');
+
+    fs.writeFileSync(path.join(seedExtraDir, 'data.json'), '{"v":3}\n');
+    const seedByPrefixedEnv = JSON.parse(
+      await out(['seed', `environments/${giEnvId}`, path.join(seedExtraDir, 'data.json'), '--path', '/workspace/cmd', '--overwrite', '--json'], { env: s2Env })
+    );
+    assert.strictEqual(seedByPrefixedEnv.environment_id, giEnvId);
+    assert.strictEqual(envFiles.get(giEnvId).files['workspace/cmd/data.json'].toString('utf8'), '{"v":3}\n');
+
+    // Errors on non-env task and repository URL
+    const plainTaskId = await submit('plain non env task', [], { env: s2Env });
+    const nonEnvErr = await failOf(['seed', plainTaskId, seedExtraDir], { env: s2Env });
+    assert(/has no sandbox environment_id/.test(nonEnvErr.stderr), nonEnvErr.stderr);
+    const repoSeedErr = await failOf(['seed', giTaskId, 'https://github.com/octocat/Spoon-Knife'], { env: s2Env });
+    assert(/cannot be combined with an existing --env|only accepts local files or directories, not git repository URLs/.test(repoSeedErr.stderr), repoSeedErr.stderr);
+    ok('gemcatch seed <task-id|env-id|environments/env-id>: --path, --exclude, --gitignore, --no-overwrite 409, --dry-run, and error cases');
+
+    // ---- (d) stats token spend estimation ----
+    const statsHome = path.join(HOME, 'stats-spend-home');
+    fs.mkdirSync(statsHome, { recursive: true });
+    // Initialize schema via CLI once, then insert representative usage rows
+    await out(['stats', '--json'], { env: { GEMCATCH_HOME: statsHome } });
+    const sdb = new Database(path.join(statsHome, 'tasks.db'));
+    const ins = sdb.prepare(
+      'INSERT INTO tasks (id, prompt, interaction_id, status, result, created_at, updated_at, model, agent, agent_model, kind, usage) ' +
+        'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+    );
+    const now = Date.now();
+    // 1. Model run (gemini-4-hydrogen) with cached + thought tokens:
+    //    uncached 60k * $1.50/1M ($0.09) + cached 40k * $0.075/1M ($0.003) + (10k+5k) * $7.50/1M ($0.1125) = $0.2055
+    ins.run('st_h1', 'p1', 'int_h1', 'completed', 'ok', now, now, 'gemini-4-hydrogen', null, null, 'task',
+      JSON.stringify({ input_tokens: 100000, output_tokens: 10000, thought_tokens: 5000, cached_tokens: 40000, total_tokens: 115000 }));
+    // 2. Antigravity run (gemini-4-neon) using camelCase SDK usage keys:
+    //    uncached 40k * $3.00/1M ($0.12) + cached 10k * $0.15/1M ($0.0015) + (4k+1k) * $15.00/1M ($0.075) = $0.1965
+    ins.run('st_ag1', 'p2', 'int_ag1', 'completed', 'ok', now + 1, now + 1, null, 'antigravity-preview-09-2026', 'gemini-4-neon', 'task',
+      JSON.stringify({ promptTokenCount: 50000, candidatesTokenCount: 4000, thoughtsTokenCount: 1000, cachedContentTokenCount: 10000, totalTokenCount: 55000 }));
+    // 3. Legacy gemini-4-argon Antigravity row -> resolves to gemini-4-carbon:
+    //    20k * $4.00/1M ($0.08) + 2k * $20.00/1M ($0.04) = $0.12
+    ins.run('st_arg', 'p3', 'int_arg', 'completed', 'ok', now + 2, now + 2, null, 'antigravity-preview-09-2026', 'gemini-4-argon', 'task',
+      JSON.stringify({ total_input_tokens: 20000, total_output_tokens: 2000, total_tokens: 22000 }));
+    // 4. Unpriced total-only row on gemini-4-hydrogen (no input/output breakdown -> unpriced)
+    ins.run('st_tot', 'p4', 'int_tot', 'completed', 'ok', now + 3, now + 3, 'gemini-4-hydrogen', null, null, 'task',
+      JSON.stringify({ total_tokens: 500 }));
+    // 5. Unknown model row (unpriced)
+    ins.run('st_unk', 'p5', 'int_unk', 'completed', 'ok', now + 4, now + 4, 'gemini-future-unknown', null, null, 'task',
+      JSON.stringify({ input_tokens: 1000, output_tokens: 200, total_tokens: 1200 }));
+    // 6. Deep Research run (included in token_usage and estimated_spend, excluded from token_spend)
+    ins.run('st_dr1', 'p6', 'int_dr1', 'completed', 'report', now + 5, now + 5, null, 'deep-research-preview-04-2026', null, 'report',
+      JSON.stringify({ input_tokens: 10000, output_tokens: 2000, total_tokens: 12000 }));
+    sdb.close();
+
+    const statsJson = JSON.parse(await out(['stats', '--json'], { env: { GEMCATCH_HOME: statsHome } }));
+    assert.strictEqual(statsJson.token_usage.tasks, 6);
+    assert.strictEqual(statsJson.token_usage.input_tokens, 181000);
+    assert.strictEqual(statsJson.token_usage.output_tokens, 18200);
+    assert.strictEqual(statsJson.token_usage.thought_tokens, 6000);
+    assert.strictEqual(statsJson.token_usage.cached_tokens, 50000);
+    assert.strictEqual(statsJson.token_usage.total_tokens, 205700);
+
+    assert.strictEqual(statsJson.token_spend.priced_tasks, 3);
+    assert.strictEqual(statsJson.token_spend.unpriced_tasks, 2);
+    assert.strictEqual(statsJson.token_spend.estimated_usd, 0.522);
+    assert.strictEqual(statsJson.token_spend.by_model.length, 4);
+    assert.strictEqual(
+      statsJson.token_spend.by_model.some((m) => /deep-research|argon/.test(m.model)),
+      false,
+      'Deep Research excluded and legacy gemini-4-argon folded into gemini-4-carbon'
+    );
+    const carbonRow = statsJson.token_spend.by_model.find((m) => m.model === 'gemini-4-carbon');
+    assert.strictEqual(carbonRow.estimated_usd, 0.12);
+    assert.strictEqual(carbonRow.free_tier, false);
+    const hydroRow = statsJson.token_spend.by_model.find((m) => m.model === 'gemini-4-hydrogen');
+    assert.strictEqual(hydroRow.tasks, 2);
+    assert.strictEqual(hydroRow.total_tokens, 115500);
+    assert.strictEqual(hydroRow.estimated_usd, 0.2055);
+    assert.strictEqual(hydroRow.free_tier, true);
+    const neonRow = statsJson.token_spend.by_model.find((m) => m.model === 'gemini-4-neon');
+    assert.strictEqual(neonRow.estimated_usd, 0.1965);
+    const unkRow = statsJson.token_spend.by_model.find((m) => m.model === 'gemini-future-unknown');
+    assert.strictEqual(unkRow.estimated_usd, null);
+
+    const statsHuman = await out(['stats'], { env: { GEMCATCH_HOME: statsHome } });
+    assert(/Token usage: 205700 total \(181000 in, 18200 out, 6000 thought, 50000 cached\) across 6 task\(s\)\./.test(statsHuman), statsHuman);
+    assert(/Token spend: \$0\.522000 across 3 priced task\(s\) \(standard paid-tier rates\), 2 unpriced\./.test(statsHuman), statsHuman);
+    assert(/gemini-4-hydrogen.*2 task\(s\).*\$0\.205500 \(free tier available\)/.test(statsHuman), statsHuman);
+    assert(/gemini-future-unknown.*1 task\(s\).*unpriced/.test(statsHuman), statsHuman);
+    ok('stats --json and human token spend estimation verified across model, Antigravity, legacy argon, unpriced, and Deep Research');
+
+    // ---- (e) export --format json continuation rollups ----
+    const expHome = path.join(HOME, 'export-rollup-home');
+    // Real 3-hop CLI continuation via REQCONT2
+    const hop1Id = await submit('REQCONT2 three hop rollup', ['--tag', 'roll'], { env: { GEMCATCH_HOME: expHome } });
+    await out(['watch', hop1Id, '--continue'], { env: { GEMCATCH_HOME: expHome } });
+    // Also a normal non-continuation task in the same tag
+    const plainExpId = await submit('plain export row', ['--tag', 'roll'], { env: { GEMCATCH_HOME: expHome } });
+    await out(['watch', plainExpId], { env: { GEMCATCH_HOME: expHome } });
+
+    const cliExport = JSON.parse(await out(['export', '--tag', 'roll', '--format', 'json'], { env: { GEMCATCH_HOME: expHome } }));
+    const cliPlainRow = cliExport.find((r) => r.id === plainExpId);
+    assert(cliPlainRow && !('continuation' in cliPlainRow), 'non-continuation row has no continuation rollup');
+    const cliContRow = cliExport.find((r) => r.kind === 'continuation');
+    assert(cliContRow && cliContRow.continuation, 'CLI 3-hop continuation row carries continuation rollup');
+    assert.strictEqual(cliContRow.continuation.root_id, hop1Id);
+    assert.strictEqual(cliContRow.continuation.hops, 3);
+    assert.strictEqual(cliContRow.continuation.hop_ids.length, 3);
+    assert.strictEqual(cliContRow.continuation.hop_ids[0], hop1Id);
+    assert.strictEqual(cliContRow.continuation.usage.total_tokens, 65536 * 2 + 42);
+
+    // Verify full input/output/thought/cached token summing across a 3-hop chain
+    const edb = new Database(path.join(expHome, 'tasks.db'));
+    const [h1, h2, h3] = cliContRow.continuation.hop_ids;
+    const updUsage = edb.prepare('UPDATE tasks SET usage = ? WHERE id = ?');
+    updUsage.run(JSON.stringify({ input_tokens: 100, output_tokens: 50, thought_tokens: 10, cached_tokens: 20, total_tokens: 160 }), h1);
+    updUsage.run(JSON.stringify({ input_tokens: 200, output_tokens: 60, thought_tokens: 15, cached_tokens: 30, total_tokens: 275 }), h2);
+    updUsage.run(JSON.stringify({ input_tokens: 300, output_tokens: 70, thought_tokens: 25, cached_tokens: 40, total_tokens: 395 }), h3);
+    edb.close();
+
+    const summedExport = JSON.parse(await out(['export', '--tag', 'roll', '--format', 'json'], { env: { GEMCATCH_HOME: expHome } }));
+    const summedCont = summedExport.find((r) => r.id === h3);
+    assert.deepStrictEqual(summedCont.continuation, {
+      root_id: h1,
+      hops: 3,
+      hop_ids: [h1, h2, h3],
+      usage: {
+        input_tokens: 600,
+        output_tokens: 180,
+        thought_tokens: 50,
+        cached_tokens: 90,
+        total_tokens: 830,
+      },
+    });
+    assert(!('continuation' in summedExport.find((r) => r.id === plainExpId)), 'non-continuation row unchanged');
+    ok('export --format json continuation rollups sum 3-hop usage and leave non-continuation rows unchanged');
+
+    // ---- (f) test-live-smoke.js verification (--dry-run, missing key, --suite seed against mock) ----
+    const runLiveSmoke = (args, envOverrides) =>
+      new Promise((resolve, reject) => {
+        const env = Object.assign({}, testEnv(), envOverrides || {});
+        for (const [k, v] of Object.entries(env)) {
+          if (v === undefined) delete env[k];
+        }
+        const child = spawn(process.execPath, [path.join(__dirname, 'test-live-smoke.js')].concat(args), {
+          env,
+          stdio: ['pipe', 'pipe', 'pipe'],
+        });
+        let stdout = '';
+        let stderr = '';
+        child.stdout.on('data', (d) => (stdout += d));
+        child.stderr.on('data', (d) => (stderr += d));
+        child.on('error', reject);
+        child.on('close', (code) => resolve({ code, stdout, stderr }));
+        child.stdin.end();
+      });
+
+    const drySmoke = await runLiveSmoke(['--dry-run'], { GEMINI_API_KEY: undefined, GOOGLE_API_KEY: undefined });
+    assert.strictEqual(drySmoke.code, 0, `--dry-run must exit 0: ${drySmoke.stderr}`);
+    assert(/Dry run \(all\):/.test(drySmoke.stdout), drySmoke.stdout);
+
+    const noKeySmoke = await runLiveSmoke(['--yes'], { GEMINI_API_KEY: undefined, GOOGLE_API_KEY: undefined });
+    assert.strictEqual(noKeySmoke.code, 2, `missing API key must exit 2: ${noKeySmoke.stderr}`);
+    assert(/GEMINI_API_KEY.*https:\/\/aistudio\.google\.com\/apikey/s.test(noKeySmoke.stderr), noKeySmoke.stderr);
+
+    const badSuiteSmoke = await runLiveSmoke(['--suite', 'invalid-suite'], {});
+    assert.strictEqual(badSuiteSmoke.code, 1, `invalid suite must exit 1: ${badSuiteSmoke.stderr}`);
+
+    const seedSmoke = await runLiveSmoke(['--suite', 'seed', '--yes'], { GEMCATCH_HOME: undefined });
+    assert.strictEqual(seedSmoke.code, 0, `live-smoke --suite seed failed (${seedSmoke.code}):\n${seedSmoke.stdout}\n${seedSmoke.stderr}`);
+    assert(/Live smoke suite 'seed' passed\./.test(seedSmoke.stdout), seedSmoke.stdout);
+    ok('test-live-smoke.js --dry-run (exit 0), missing key (exit 2), and --suite seed --yes against mock passed');
   }
 
   server.close();
