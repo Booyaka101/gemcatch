@@ -2,10 +2,13 @@
 
 const fs = require('fs');
 const path = require('path');
+const zlib = require('zlib');
 
 const BLOCK_SIZE = 512;
 const REGULAR_TYPES = new Set(['0', '\0', '7', '']);
 const UNSAFE_TYPES = new Set(['1', '2', '3', '4', '6']);
+const DEFAULT_EXCLUDES = Object.freeze(['.git', 'node_modules', '.venv', '__pycache__']);
+const DEFAULT_MAX_BYTES = Number(process.env.GEMCATCH_SEED_MAX_BYTES) || 100 * 1024 * 1024;
 
 function tarError(code, message) {
   return Object.assign(new Error(message), { code });
@@ -224,6 +227,31 @@ function extract(buf, outDir) {
   return extracted;
 }
 
+function encodePaxRecord(key, value) {
+  const prefix = `${key}=${value}\n`;
+  const baseBytes = Buffer.byteLength(prefix, 'utf8');
+  let total = baseBytes + String(baseBytes).length + 1;
+  while (String(total).length + 1 + baseBytes !== total) {
+    total = baseBytes + String(total).length + 1;
+  }
+  return Buffer.from(`${total} ${prefix}`, 'utf8');
+}
+
+function fitsUstarPath(name) {
+  const nameBuf = Buffer.from(name, 'utf8');
+  if (nameBuf.length <= 100) return true;
+  const slash = name.lastIndexOf('/');
+  const prefix = slash > 0 ? name.slice(0, slash) : '';
+  const base = slash > 0 ? name.slice(slash + 1) : name;
+  return Buffer.byteLength(prefix, 'utf8') <= 155 && Buffer.byteLength(base, 'utf8') <= 100;
+}
+
+function truncatedUstarName(name) {
+  const leaf = name.split('/').filter(Boolean).pop() || 'file';
+  const safe = Buffer.from(leaf.replace(/[^\x20-\x7e]/g, '_'), 'utf8').subarray(0, 90).toString('utf8');
+  return safe || 'file';
+}
+
 function makeHeader(name, size, typeflag, mode) {
   const hdr = Buffer.alloc(BLOCK_SIZE, 0);
   const nameBuf = Buffer.from(name, 'utf8');
@@ -253,24 +281,449 @@ function makeHeader(name, size, typeflag, mode) {
   return hdr;
 }
 
+function appendPackedEntry(chunks, name, type, data, mode) {
+  chunks.push(makeHeader(name, type === '5' ? 0 : data.length, type, mode));
+  if (type !== '5' && data.length) {
+    chunks.push(data);
+    const rem = data.length % BLOCK_SIZE;
+    if (rem) chunks.push(Buffer.alloc(BLOCK_SIZE - rem, 0));
+  }
+}
+
 function pack(entries) {
   const chunks = [];
   for (const e of entries) {
     const type = e.type || '0';
     const data = e.content == null ? Buffer.alloc(0) : Buffer.isBuffer(e.content) ? e.content : Buffer.from(String(e.content), 'utf8');
-    chunks.push(makeHeader(e.name, type === '5' ? 0 : data.length, type, e.mode));
-    if (type !== '5' && data.length) {
-      chunks.push(data);
-      const rem = data.length % BLOCK_SIZE;
-      if (rem) chunks.push(Buffer.alloc(BLOCK_SIZE - rem, 0));
+    const needsPax = (type === '0' || type === '5') && !fitsUstarPath(e.name);
+    if (needsPax) {
+      const paxData = encodePaxRecord('path', e.name);
+      const paxName = `PaxHeader/${truncatedUstarName(e.name)}`.slice(0, 100);
+      appendPackedEntry(chunks, paxName, 'x', paxData, 0o644);
+      appendPackedEntry(chunks, truncatedUstarName(e.name), type, data, e.mode);
+    } else {
+      appendPackedEntry(chunks, e.name, type, data, e.mode);
     }
   }
   chunks.push(Buffer.alloc(BLOCK_SIZE * 2, 0));
   return Buffer.concat(chunks);
 }
 
+function isInsideRoot(root, candidate) {
+  const rel = path.relative(root, candidate);
+  return rel === '' || (rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
+}
+
+function patternMatcher(pat) {
+  if (pat instanceof RegExp) return (relPosix, name) => pat.test(relPosix) || pat.test(name);
+  const norm = String(pat).replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+  if (!norm) return () => false;
+  if (norm.includes('*') || norm.includes('?')) {
+    const escaped = norm
+      .replace(/[.+^${}()|[\]\\]/g, '\\$&')
+      .replace(/\*\*|\*|\?/g, (tok) => (tok === '**' ? '.*' : tok === '*' ? '[^/]*' : '[^/]'));
+    const re = new RegExp(`^${escaped}$`);
+    return norm.includes('/') ? (relPosix) => re.test(relPosix) : (relPosix, name) => re.test(name) || re.test(relPosix);
+  }
+  if (norm.includes('/')) return (relPosix) => relPosix === norm || relPosix.startsWith(`${norm}/`);
+  return (_relPosix, name) => name === norm;
+}
+
+function stripTrailingSpaces(line) {
+  let end = line.length;
+  while (end > 0 && line[end - 1] === ' ') {
+    let slashes = 0;
+    while (end - 2 - slashes >= 0 && line[end - 2 - slashes] === '\\') {
+      slashes += 1;
+    }
+    if (slashes % 2 === 1) break;
+    end -= 1;
+  }
+  return line.slice(0, end);
+}
+
+function escapeRegexChar(ch) {
+  return ch.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function parseCharClass(glob, start) {
+  let i = start + 1;
+  if (i >= glob.length) return null;
+  let neg = false;
+  if (glob[i] === '!' || glob[i] === '^') {
+    neg = true;
+    i += 1;
+  }
+  let body = '';
+  if (i < glob.length && glob[i] === ']') {
+    body += '\\]';
+    i += 1;
+  }
+  while (i < glob.length && glob[i] !== ']') {
+    const ch = glob[i];
+    if (ch === '\\' && i + 1 < glob.length) {
+      const next = glob[i + 1];
+      body += next === ']' || next === '\\' || next === '^' || next === '-' ? `\\${next}` : next;
+      i += 2;
+    } else if (ch === '[') {
+      body += '\\[';
+      i += 1;
+    } else {
+      body += ch;
+      i += 1;
+    }
+  }
+  if (i >= glob.length || glob[i] !== ']' || !body) return null;
+  const expr = neg ? `[^/${body}]` : `(?!\\/)[${body}]`;
+  return { expr, nextIndex: i + 1 };
+}
+
+function globToRegex(glob) {
+  if (glob === '**') return /^.*$/;
+  let out = '';
+  let i = 0;
+  if (glob.startsWith('**/')) {
+    out += '(?:.+/)?';
+    i = 3;
+    while (glob.startsWith('**/', i)) i += 3;
+  }
+  while (i < glob.length) {
+    if (glob.startsWith('/**/', i)) {
+      out += '(?:/|/.+/)';
+      i += 4;
+      while (glob.startsWith('**/', i)) i += 3;
+      continue;
+    }
+    if (i + 3 === glob.length && glob.startsWith('/**', i)) {
+      out += '/.*';
+      i += 3;
+      continue;
+    }
+    const ch = glob[i];
+    if (ch === '\\' && i + 1 < glob.length) {
+      out += escapeRegexChar(glob[i + 1]);
+      i += 2;
+    } else if (ch === '*') {
+      if (glob[i + 1] === '*') {
+        out += i > 0 && glob[i - 1] === '/' && i + 2 === glob.length ? '.*' : '[^/]*';
+        i += 2;
+      } else {
+        out += '[^/]*';
+        i += 1;
+      }
+    } else if (ch === '?') {
+      out += '[^/]';
+      i += 1;
+    } else if (ch === '[') {
+      const cls = parseCharClass(glob, i);
+      if (cls) {
+        out += cls.expr;
+        i = cls.nextIndex;
+      } else {
+        out += '\\[';
+        i += 1;
+      }
+    } else {
+      out += escapeRegexChar(ch);
+      i += 1;
+    }
+  }
+  try {
+    return new RegExp(`^${out}$`);
+  } catch (_) {
+    return null;
+  }
+}
+
+function parseGitignore(content, baseRelPosix) {
+  const base = baseRelPosix ? String(baseRelPosix).replace(/^\/+|\/+$/g, '') : '';
+  const rules = [];
+  for (const rawLine of String(content || '').split(/\r?\n/)) {
+    if (!rawLine || rawLine.startsWith('#')) continue;
+    let line = stripTrailingSpaces(rawLine);
+    if (!line) continue;
+
+    let negated = false;
+    if (line.startsWith('!')) {
+      negated = true;
+      line = line.slice(1);
+    }
+    if (!line) continue;
+    line = line.replace(/^\\([#!])/, '$1');
+
+    const dirOnly = line.endsWith('/');
+    if (dirOnly) {
+      line = line.replace(/\/+$/, '');
+      if (!line) continue;
+    }
+
+    const anchored = line.includes('/');
+    if (line.startsWith('/')) {
+      line = line.replace(/^\/+/, '');
+      if (!line) continue;
+    }
+
+    const regex = globToRegex(line);
+    if (regex) rules.push({ base, negated, dirOnly, anchored, regex });
+  }
+  return rules;
+}
+
+function matchGitignoreRule(rule, relPosix, name, isDir) {
+  if (rule.dirOnly && !isDir) return false;
+  let subRel = relPosix;
+  if (rule.base) {
+    const prefix = `${rule.base}/`;
+    if (!relPosix.startsWith(prefix)) return false;
+    subRel = relPosix.slice(prefix.length);
+  }
+  return rule.anchored ? rule.regex.test(subRel) : rule.regex.test(name);
+}
+
+function compileGitignore(rules) {
+  const list = rules || [];
+  return (relPosix, name, isDir) => {
+    let ignored = false;
+    for (const rule of list) {
+      if (matchGitignoreRule(rule, relPosix, name, isDir)) {
+        ignored = !rule.negated;
+      }
+    }
+    return ignored;
+  };
+}
+
+function compileExcludes(exclude, include) {
+  if (typeof exclude === 'function') return exclude;
+  let list;
+  if (exclude === undefined) list = DEFAULT_EXCLUDES.slice();
+  else if (exclude === null || exclude === false) list = [];
+  else if (Array.isArray(exclude) || exclude instanceof Set) list = [...exclude];
+  else throw tarError('TAR_INVALID', 'exclude must be an array, Set, function, or false');
+
+  if (include && (Array.isArray(include) || include instanceof Set)) {
+    const incSet = new Set([...include].map((v) => String(v).replace(/\\/g, '/').replace(/^\/+|\/+$/g, '')));
+    list = list.filter((p) => !(typeof p === 'string' && incSet.has(p.replace(/\\/g, '/').replace(/^\/+|\/+$/g, ''))));
+  }
+  const matchers = list.map(patternMatcher);
+  return (relPosix, name, isDir) => matchers.some((fn) => fn(relPosix, name, isDir));
+}
+
+function validateMaxBytes(maxBytes) {
+  if (maxBytes === undefined) return DEFAULT_MAX_BYTES;
+  if (typeof maxBytes !== 'number' || Number.isNaN(maxBytes) || maxBytes <= 0) {
+    throw tarError('TAR_LIMIT', `invalid maxBytes ceiling '${maxBytes}'`);
+  }
+  return maxBytes;
+}
+
+function assertReadableFile(filePath, label) {
+  let fd;
+  try {
+    fd = fs.openSync(filePath, 'r');
+  } catch (err) {
+    throw tarError('TAR_UNREADABLE', `cannot read '${label}': ${err.message}`);
+  } finally {
+    if (fd !== undefined) fs.closeSync(fd);
+  }
+}
+
+function resolveSafeSymlink(realRoot, curDir, fullPath, relPosix) {
+  let linkTarget;
+  try {
+    linkTarget = fs.readlinkSync(fullPath);
+  } catch (err) {
+    throw tarError('TAR_UNSAFE', `refusing unreadable symlink '${relPosix}': ${err.message}`);
+  }
+  let realTarget;
+  try {
+    realTarget = fs.realpathSync(fullPath);
+  } catch (_) {
+    const logical = path.resolve(curDir, linkTarget.replace(/^\\\\\?\\/, ''));
+    if (!isInsideRoot(realRoot, logical)) {
+      throw tarError('TAR_UNSAFE', `refusing escaping symlink '${relPosix}' -> '${linkTarget}'`);
+    }
+    throw tarError('TAR_UNSAFE', `refusing broken or cyclic symlink '${relPosix}'`);
+  }
+  if (!isInsideRoot(realRoot, realTarget)) {
+    throw tarError('TAR_UNSAFE', `refusing escaping symlink '${relPosix}' -> '${linkTarget}'`);
+  }
+  return realTarget;
+}
+
+function walkTarget(rootPath, opts) {
+  const o = opts || {};
+  const maxBytes = validateMaxBytes(o.maxBytes);
+  const raw = String(rootPath || '').trim();
+  if (!raw) throw tarError('TAR_NOT_FOUND', 'seed path is required');
+  let rootLstat;
+  try {
+    rootLstat = fs.lstatSync(raw);
+  } catch (_) {
+    throw tarError('TAR_NOT_FOUND', `seed path not found: ${raw}`);
+  }
+  let realRoot;
+  try {
+    realRoot = fs.realpathSync(raw);
+  } catch (err) {
+    throw tarError('TAR_UNREADABLE', `cannot resolve '${raw}': ${err.message}`);
+  }
+  const rootStat = rootLstat.isSymbolicLink() ? fs.statSync(realRoot) : rootLstat;
+
+  if (rootStat.isFile()) {
+    const leaf = path.basename(path.resolve(raw));
+    if (!leaf || leaf === '.' || leaf === '..') {
+      throw tarError('TAR_UNSAFE', `invalid seed filename '${raw}'`);
+    }
+    assertReadableFile(realRoot, leaf);
+    if (rootStat.size > maxBytes) {
+      throw tarError('TAR_LIMIT', `seed file '${raw}' (${rootStat.size} bytes) exceeds maxBytes limit (${maxBytes} bytes)`);
+    }
+    const mode = rootStat.mode & 0o111 ? 0o755 : 0o644;
+    return {
+      rootPath: realRoot,
+      isFile: true,
+      rawBytes: rootStat.size,
+      files: [{ relPosix: leaf, fullPath: realRoot, size: rootStat.size, mode }],
+    };
+  }
+
+  if (!rootStat.isDirectory()) {
+    throw tarError('TAR_UNSAFE', `seed path must be a regular file or directory: ${raw}`);
+  }
+
+  const useGitignore = Boolean(o.gitignore);
+  const isExcluded = compileExcludes(o.exclude, o.include);
+  const ancestors = new Set([realRoot]);
+  const files = [];
+  let rawBytes = 0;
+
+  function loadDirGitignore(curDir, relPosix, parentRules) {
+    const giPath = path.join(curDir, '.gitignore');
+    const lst = fs.lstatSync(giPath, { throwIfNoEntry: false });
+    if (!lst || !lst.isFile()) return parentRules;
+    let content;
+    try {
+      content = fs.readFileSync(giPath, 'utf8');
+    } catch (err) {
+      throw tarError('TAR_UNREADABLE', `cannot read '${relPosix ? `${relPosix}/.gitignore` : '.gitignore'}': ${err.message}`);
+    }
+    const parsed = parseGitignore(content, relPosix);
+    return parsed.length ? parentRules.concat(parsed) : parentRules;
+  }
+
+  function walk(curDir, relParts, ignoreRules) {
+    const activeRules = useGitignore ? loadDirGitignore(curDir, relParts.join('/'), ignoreRules) : ignoreRules;
+    const isGitignored = useGitignore && activeRules.length ? compileGitignore(activeRules) : null;
+
+    let dirents;
+    try {
+      dirents = fs.readdirSync(curDir, { withFileTypes: true });
+    } catch (err) {
+      throw tarError('TAR_UNREADABLE', `cannot read directory '${curDir}': ${err.message}`);
+    }
+    dirents.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+    for (const d of dirents) {
+      if (d.name.includes('\0')) throw tarError('TAR_UNSAFE', `refusing NUL byte in filename '${d.name}'`);
+      const rel = relParts.concat(d.name);
+      const relPosix = rel.join('/');
+      if (isExcluded(relPosix, d.name, d.isDirectory())) continue;
+
+      const fullPath = path.join(curDir, d.name);
+      const lst = fs.lstatSync(fullPath);
+      const targetPath = lst.isSymbolicLink() ? resolveSafeSymlink(realRoot, curDir, fullPath, relPosix) : fullPath;
+      const st = lst.isSymbolicLink() ? fs.statSync(targetPath) : lst;
+      if (isGitignored && isGitignored(relPosix, d.name, st.isDirectory())) continue;
+
+      if (st.isDirectory()) {
+        const realSub = fs.realpathSync(targetPath);
+        if (ancestors.has(realSub)) {
+          throw tarError('TAR_UNSAFE', `refusing cyclic directory symlink '${relPosix}'`);
+        }
+        ancestors.add(realSub);
+        try {
+          walk(realSub, rel, activeRules);
+        } finally {
+          ancestors.delete(realSub);
+        }
+      } else if (st.isFile()) {
+        assertReadableFile(targetPath, relPosix);
+        rawBytes += st.size;
+        if (rawBytes > maxBytes) {
+          throw tarError('TAR_LIMIT', `seed directory '${raw}' exceeds maxBytes limit (${rawBytes} > ${maxBytes} bytes)`);
+        }
+        files.push({
+          relPosix,
+          fullPath: targetPath,
+          size: st.size,
+          mode: st.mode & 0o111 ? 0o755 : 0o644,
+        });
+      } else {
+        throw tarError('TAR_UNSAFE', `refusing unsupported non-regular entry '${relPosix}'`);
+      }
+    }
+  }
+
+  walk(realRoot, [], []);
+  if (!files.length) {
+    throw tarError('TAR_EMPTY', `no files found to pack in '${raw}' (directory is empty or all files were excluded)`);
+  }
+  return { rootPath: realRoot, isFile: false, rawBytes, files };
+}
+
+function inspectDirectory(rootPath, opts) {
+  const res = walkTarget(rootPath, opts);
+  return {
+    rootPath: res.rootPath,
+    isFile: res.isFile,
+    fileCount: res.files.length,
+    rawBytes: res.rawBytes,
+    files: res.files.map((f) => f.relPosix),
+  };
+}
+
+// Walks a file or directory safely, normalizing POSIX paths and packing via
+// pack() (gzipped by default for environment upload).
+function packDirectory(rootPath, opts) {
+  const o = opts || {};
+  const maxBytes = validateMaxBytes(o.maxBytes);
+  const gzip = o.gzip !== false;
+  const res = walkTarget(rootPath, o);
+  const entries = res.files.map((f) => {
+    let content;
+    try {
+      content = fs.readFileSync(f.fullPath);
+    } catch (err) {
+      throw tarError('TAR_UNREADABLE', `cannot read '${f.relPosix}': ${err.message}`);
+    }
+    if (content.length !== f.size) {
+      throw tarError('TAR_CHANGED', `'${f.relPosix}' changed size while packing; run again`);
+    }
+    return { name: f.relPosix, content, mode: f.mode };
+  });
+  const tarBuf = pack(entries);
+  const buffer = gzip ? zlib.gzipSync(tarBuf) : tarBuf;
+  if (buffer.length > maxBytes) {
+    throw tarError('TAR_LIMIT', `packed archive (${buffer.length} bytes) exceeds maxBytes limit (${maxBytes} bytes)`);
+  }
+  return {
+    buffer,
+    bytes: buffer.length,
+    tarBytes: tarBuf.length,
+    rawBytes: res.rawBytes,
+    fileCount: res.files.length,
+    files: res.files.map((f) => f.relPosix),
+    isFile: res.isFile,
+    gzip,
+  };
+}
+
 module.exports = {
+  DEFAULT_EXCLUDES,
+  DEFAULT_MAX_BYTES,
   isTarArchive,
   extract,
   pack,
+  inspectDirectory,
+  packDirectory,
 };

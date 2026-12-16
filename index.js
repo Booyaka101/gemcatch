@@ -243,8 +243,9 @@ function estimatedSpend(agentRows) {
 // A --dry-run's lines: the sources it would have sent, then the band, the
 // honesty note and that nothing went, in the confirmation's order.
 function dryRunSpend(agentId, count, planning, src, extra) {
-  const line = `${spendLine(agentId, count, planning, extra)}${spendNote(planning, false)}. Nothing submitted (--dry-run).`;
-  return [...sources.describe(src), line].join('\n');
+  const e = extra || {};
+  const line = `${spendLine(agentId, count, planning, e)}${spendNote(planning, false)}. Nothing submitted (--dry-run).`;
+  return [...sources.describe(src), ...describeSeed(e.seed), line].join('\n');
 }
 
 function askYesNo(question) {
@@ -262,8 +263,10 @@ function askYesNo(question) {
 // or throws (no way to ask). Runs BEFORE any row is written, so a declined or
 // refused submission leaves the tasks table untouched.
 async function confirmSpend(agentId, count, opts, planning, src, extra) {
+  const e = extra || {};
   for (const line of sources.describe(src)) console.error(line);
-  console.error(`${spendLine(agentId, count, planning, extra)}${spendNote(planning, true)}.`);
+  for (const line of describeSeed(e.seed)) console.error(line);
+  console.error(`${spendLine(agentId, count, planning, e)}${spendNote(planning, true)}.`);
   if (opts.yes) return;
   // GEMCATCH_ASSUME_TTY lets the offline suite drive the interactive branch
   // through a pipe; real non-TTY callers (cron, CI, scripts) must say --yes.
@@ -301,6 +304,21 @@ function resolveAgentOpts(opts, cmd) {
     if (opts.env !== undefined) {
       throw new Error('--env applies to --agent runs, not model runs');
     }
+    if (opts.seed !== undefined) {
+      throw new Error('--seed applies to --agent antigravity runs, not model runs');
+    }
+    if (opts.seedPath !== undefined) {
+      throw new Error('--seed-path applies to --agent antigravity runs, not model runs');
+    }
+    if (opts.seedExclude && opts.seedExclude.length) {
+      throw new Error('--seed-exclude applies to --agent antigravity runs, not model runs');
+    }
+    if (opts.seedGitignore) {
+      throw new Error('--seed-gitignore applies to --agent antigravity runs, not model runs');
+    }
+    if (cmd.getOptionValueSource('seedOverwrite') === 'cli') {
+      throw new Error('--seed-overwrite / --no-seed-overwrite applies to --agent antigravity runs, not model runs');
+    }
     return null;
   }
   if (cmd.getOptionValueSource('model') === 'cli') {
@@ -310,17 +328,32 @@ function resolveAgentOpts(opts, cmd) {
     );
   }
   const agent = gemini.resolveAgent(opts.agent);
-  gemini.validateAgentModel(opts.agentModel, agent);
+  opts.agentModel = gemini.validateAgentModel(opts.agentModel, agent);
   if (opts.plan && gemini.isAntigravityAgent(agent)) {
     throw new Error('--plan applies to Deep Research agents, not antigravity');
   }
   if (opts.env !== undefined) {
-    if (/^deep-research/i.test(agent)) {
+    if (!gemini.isAntigravityAgent(agent)) {
       throw new Error(`--env applies to antigravity agents, not ${agent}`);
     }
     if (!String(opts.env).trim()) {
       throw new Error('--env requires a value (remote, an environment_id, or none)');
     }
+  }
+  if (opts.seed !== undefined && !gemini.isAntigravityAgent(agent)) {
+    throw new Error(`--seed applies to antigravity agents, not ${agent}`);
+  }
+  if (opts.seedPath !== undefined && !gemini.isAntigravityAgent(agent)) {
+    throw new Error(`--seed-path applies to antigravity agents, not ${agent}`);
+  }
+  if (opts.seedExclude && opts.seedExclude.length && !gemini.isAntigravityAgent(agent)) {
+    throw new Error(`--seed-exclude applies to antigravity agents, not ${agent}`);
+  }
+  if (opts.seedGitignore && !gemini.isAntigravityAgent(agent)) {
+    throw new Error(`--seed-gitignore applies to antigravity agents, not ${agent}`);
+  }
+  if (cmd.getOptionValueSource('seedOverwrite') === 'cli' && !gemini.isAntigravityAgent(agent)) {
+    throw new Error(`--seed-overwrite / --no-seed-overwrite applies to antigravity agents, not ${agent}`);
   }
   return agent;
 }
@@ -331,7 +364,165 @@ function resolvedEnvArg(opts, agent) {
 }
 
 function dbEnvId(envArg) {
-  return envArg && envArg !== 'remote' && envArg !== 'none' ? envArg : null;
+  return typeof envArg === 'string' && envArg && envArg !== 'remote' && envArg !== 'none' ? envArg : null;
+}
+
+function seedOptsFromCmd(opts, cmd) {
+  return {
+    exclude: opts.seedExclude,
+    gitignore: opts.seedGitignore,
+    overwrite: opts.seedOverwrite,
+    explicitOverwrite: cmd.getOptionValueSource('seedOverwrite') === 'cli',
+  };
+}
+
+function resolveSeed(seedRaw, seedPathRaw, envArg, seedOpts) {
+  const o = Array.isArray(seedOpts) ? { exclude: seedOpts } : seedOpts || {};
+  const extraExcludes = Array.isArray(o.exclude) ? o.exclude.filter(Boolean) : [];
+  const gitignore = !!o.gitignore;
+  const overwrite = o.overwrite !== false;
+  const explicitOverwrite = !!o.explicitOverwrite;
+  if (seedRaw === undefined) {
+    if (seedPathRaw !== undefined) throw new Error('--seed-path requires --seed');
+    if (extraExcludes.length) throw new Error('--seed-exclude requires --seed');
+    if (gitignore) throw new Error('--seed-gitignore requires --seed');
+    if (explicitOverwrite) throw new Error('--seed-overwrite / --no-seed-overwrite requires --seed');
+    return null;
+  }
+  if (envArg === 'none') {
+    throw new Error('--seed cannot be used with --env none (no sandbox environment to seed)');
+  }
+  const rawPath = seedPathRaw === undefined ? '/workspace' : String(seedPathRaw);
+  const trimmedPath = rawPath.trim();
+  if (!trimmedPath || trimmedPath.includes('\0')) {
+    throw new Error('--seed-path must be a non-empty sandbox directory path');
+  }
+  const parts = trimmedPath.replace(/\\/g, '/').split('/').filter(Boolean);
+  if (!parts.length || parts.some((p) => p === '.' || p === '..')) {
+    throw new Error(`--seed-path '${rawPath}' must name a safe sandbox subdirectory (e.g. /workspace)`);
+  }
+  const remotePath = parts.join('/');
+  const target = `/${remotePath}`;
+  const spec = String(seedRaw).trim();
+  if (!spec) throw new Error('--seed requires a local directory/file path or an https:// git repository URL');
+
+  const isHttps = /^https:\/\//i.test(spec);
+  const hasOtherScheme = !isHttps && /^[a-z][a-z0-9+.-]*:\/\//i.test(spec);
+  const isScpGit = /^[^/\\@]+@[^:/\\]+:.+/.test(spec);
+  if (hasOtherScheme || isScpGit) {
+    throw new Error(`--seed ${sources.shownUrl(spec)}: only local paths and https:// git URLs are supported`);
+  }
+  if (isHttps) {
+    let parsed;
+    try {
+      parsed = new URL(spec);
+    } catch (_) {
+      throw new Error(`--seed ${sources.shownUrl(spec)}: invalid repository URL`);
+    }
+    if (!parsed.hostname || !parsed.pathname || parsed.pathname === '/') {
+      throw new Error(`--seed ${sources.shownUrl(spec)}: invalid git repository URL`);
+    }
+    if (dbEnvId(envArg)) {
+      throw new Error(
+        `--seed with a git repository URL cannot be combined with an existing --env '${envArg}'; ` +
+          'use --env remote or seed a local path instead'
+      );
+    }
+    if (extraExcludes.length) {
+      throw new Error('--seed-exclude applies to local paths, not git repository URLs');
+    }
+    if (gitignore) {
+      throw new Error('--seed-gitignore applies to local paths, not git repository URLs');
+    }
+    if (explicitOverwrite) {
+      throw new Error('--seed-overwrite / --no-seed-overwrite applies to local paths, not git repository URLs');
+    }
+    return {
+      kind: 'repository',
+      source: spec,
+      shownSource: sources.shownUrl(spec),
+      remotePath,
+      target,
+    };
+  }
+
+  const exclude = extraExcludes.length ? [...tar.DEFAULT_EXCLUDES, ...extraExcludes] : undefined;
+  const info = tar.inspectDirectory(spec, { exclude, gitignore });
+  return {
+    kind: 'local',
+    source: spec,
+    rootPath: info.rootPath,
+    isFile: info.isFile,
+    fileCount: info.fileCount,
+    rawBytes: info.rawBytes,
+    exclude,
+    gitignore,
+    overwrite,
+    remotePath,
+    target,
+  };
+}
+
+function describeSeed(seed) {
+  if (!seed) return [];
+  if (seed.kind === 'repository') {
+    return [`Seed: ${seed.shownSource} -> ${seed.target} (git repository)`];
+  }
+  const noun = seed.fileCount === 1 ? 'file' : 'files';
+  const flags = [
+    ...(seed.gitignore ? ['.gitignore'] : []),
+    ...(seed.overwrite === false ? ['no-overwrite'] : []),
+  ];
+  const suffix = flags.length ? `, ${flags.join(', ')}` : '';
+  return [`Seed: ${seed.source} -> ${seed.target} (${seed.fileCount} ${noun}, ${sources.size(seed.rawBytes)}${suffix})`];
+}
+
+function previewSeed(seed) {
+  if (!seed) return {};
+  if (seed.kind === 'repository') {
+    return { seed: { type: 'repository', source: seed.shownSource, target: seed.target } };
+  }
+  return {
+    seed: {
+      type: 'local',
+      source: seed.source,
+      target: seed.target,
+      file_count: seed.fileCount,
+      bytes: seed.rawBytes,
+      ...(seed.gitignore ? { gitignore: true } : {}),
+      ...(seed.overwrite === false ? { overwrite: false } : {}),
+    },
+  };
+}
+
+function repositoryEnvironment(seed) {
+  return { type: 'remote', sources: [{ type: 'repository', source: seed.source, target: seed.target }] };
+}
+
+async function uploadSeedArchive(seed, envArg, archive) {
+  let envId = dbEnvId(envArg);
+  if (!envId) {
+    console.error(edim('Creating remote sandbox environment...'));
+    const created = await gemini.createEnvironment({});
+    const rawId = created && (created.id || created.name);
+    envId = rawId ? gemini.environmentResourceName(rawId).replace(/^environments\//, '') : null;
+    if (!envId) throw new Error('environments.create did not return an environment id');
+  }
+  console.error(
+    edim(`Seeding ${archive.fileCount} file(s) (${sources.size(archive.bytes)} archive) into ${envId}:${seed.target}...`)
+  );
+  await gemini.uploadEnvironmentFile(envId, seed.remotePath, archive.buffer, {
+    extract: true,
+    overwrite: seed.overwrite,
+  });
+  return envId;
+}
+
+async function prepareSeedEnvironment(seed, envArg) {
+  if (!seed) return envArg;
+  if (seed.kind === 'repository') return repositoryEnvironment(seed);
+  const archive = tar.packDirectory(seed.source, { exclude: seed.exclude, gitignore: seed.gitignore });
+  return uploadSeedArchive(seed, envArg, archive);
 }
 
 // --- sources --------------------------------------------------------------
@@ -378,9 +569,16 @@ function addModelConfigOptions(cmd) {
 }
 
 function addAgentExecOptions(cmd) {
+  const collect = (v, list) => (list || []).concat(v);
   return cmd
     .option('--agent-model <id>', `model for antigravity agent (${gemini.ANTIGRAVITY_MODELS.join(', ')})`)
-    .option('--env <remote|id>', "sandbox environment for agent runs ('remote', an environment_id, or 'none')");
+    .option('--env <remote|id>', "sandbox environment for agent runs ('remote', an environment_id, or 'none')")
+    .option('--seed <path|url>', 'seed sandbox workspace from a local path or https git URL (--agent antigravity)')
+    .option('--seed-path <sandbox-dir>', 'target directory inside the sandbox for --seed (default: /workspace)')
+    .option('--seed-exclude <glob>', 'extra directory or file glob to exclude when seeding locally (repeatable)', collect)
+    .option('--seed-gitignore', 'respect .gitignore rules when seeding a local directory')
+    .option('--seed-overwrite', 'overwrite existing files in the sandbox when seeding (default)')
+    .option('--no-seed-overwrite', 'fail with 409 Conflict instead of overwriting existing sandbox files');
 }
 
 function addWatchStreamOptions(cmd) {
@@ -965,6 +1163,7 @@ addSourceOptions(research)
     try {
       const agent = resolveAgentOpts(opts, cmd);
       const envArg = resolvedEnvArg(opts, agent);
+      const seed = resolveSeed(opts.seed, opts.seedPath, envArg, seedOptsFromCmd(opts, cmd));
       const cfg = resolveModelConfig(opts, agent ? null : opts.model, agent);
       const src = await sources.resolve(opts, agent);
       for (const w of src.warnings) console.error(`Note: ${w}`);
@@ -981,6 +1180,7 @@ addSourceOptions(research)
             model: agent ? null : opts.model,
             ...(opts.agentModel ? { agent_model: opts.agentModel } : {}),
             ...(envArg ? { environment: envArg } : {}),
+            ...previewSeed(seed),
             ...modelConfigJson(cfg.thinkingLevel, cfg.maxOutputTokens),
             plan: !!opts.plan,
             prompt,
@@ -988,7 +1188,7 @@ addSourceOptions(research)
           },
           () => {
             if (agent) {
-              console.log(dryRunSpend(agent, 1, opts.plan, src, { agentModel: opts.agentModel, env: envArg }));
+              console.log(dryRunSpend(agent, 1, opts.plan, src, { agentModel: opts.agentModel, env: envArg, seed }));
             } else {
               for (const line of sources.describe(src)) console.log(line);
               const label = modelConfigLabel(cfg.thinkingLevel, cfg.maxOutputTokens);
@@ -998,14 +1198,15 @@ addSourceOptions(research)
         );
         return;
       }
-      if (agent) await confirmSpend(agent, 1, opts, opts.plan, src, { agentModel: opts.agentModel, env: envArg });
+      if (agent) await confirmSpend(agent, 1, opts, opts.plan, src, { agentModel: opts.agentModel, env: envArg, seed });
+      const effectiveEnv = await prepareSeedEnvironment(seed, envArg);
       const attached = await attachFiles(src.files, opts.plan);
       id = store.createTask({
         prompt,
         model: agent ? null : opts.model,
         agent,
         agentModel: opts.agentModel,
-        environmentId: dbEnvId(envArg),
+        environmentId: dbEnvId(effectiveEnv),
         systemInstruction: opts.system,
         tag: opts.tag,
         kind: opts.plan ? 'plan' : 'task',
@@ -1018,7 +1219,7 @@ addSourceOptions(research)
         model: opts.model,
         agent,
         agentModel: opts.agentModel,
-        environment: envArg,
+        environment: effectiveEnv,
         systemInstruction: opts.system,
         collaborativePlanning: planning,
         thinkingLevel: cfg.thinkingLevel,
@@ -1153,6 +1354,7 @@ addSourceOptions(batch)
     try {
       const agent = resolveAgentOpts(opts, cmd);
       const envArg = resolvedEnvArg(opts, agent);
+      const seed = resolveSeed(opts.seed, opts.seedPath, envArg, seedOptsFromCmd(opts, cmd));
       const cfg = resolveModelConfig(opts, agent ? null : opts.model, agent);
       const src = await sources.resolve(opts, agent);
       for (const w of src.warnings) console.error(`Note: ${w}`);
@@ -1179,6 +1381,7 @@ addSourceOptions(batch)
           ...(agent ? {} : { model: opts.model }),
           ...(opts.agentModel ? { agent_model: opts.agentModel } : {}),
           ...(envArg ? { environment: envArg } : {}),
+          ...previewSeed(seed),
           ...modelConfigJson(cfg.thinkingLevel, cfg.maxOutputTokens),
           plan: !!opts.plan,
           prompts,
@@ -1187,7 +1390,7 @@ addSourceOptions(batch)
         emit(opts.json, payload, () => {
           if (agent) {
             // The whole point of the guard: N × the per-task band, up front.
-            console.log(dryRunSpend(agent, prompts.length, opts.plan, src, { agentModel: opts.agentModel, env: envArg }));
+            console.log(dryRunSpend(agent, prompts.length, opts.plan, src, { agentModel: opts.agentModel, env: envArg, seed }));
           } else {
             for (const line of sources.describe(src)) console.log(line);
             const label = modelConfigLabel(cfg.thinkingLevel, cfg.maxOutputTokens);
@@ -1200,19 +1403,31 @@ addSourceOptions(batch)
 
       // An agent batch multiplies a per-task dollar band by the whole file, so
       // it is confirmed as one total before a single row is written.
-      if (agent) await confirmSpend(agent, prompts.length, opts, opts.plan, src, { agentModel: opts.agentModel, env: envArg });
+      if (agent) await confirmSpend(agent, prompts.length, opts, opts.plan, src, { agentModel: opts.agentModel, env: envArg, seed });
+      let seedArchive = null;
+      let sharedBatchEnv = envArg;
+      if (seed) {
+        if (seed.kind === 'repository') {
+          sharedBatchEnv = repositoryEnvironment(seed);
+        } else {
+          seedArchive = tar.packDirectory(seed.source, { exclude: seed.exclude, gitignore: seed.gitignore });
+          if (dbEnvId(envArg)) sharedBatchEnv = await uploadSeedArchive(seed, envArg, seedArchive);
+        }
+      }
       // Uploaded once (see uploadAll) and attached to every prompt in the file.
       const attached = await attachFiles(src.files, opts.plan);
 
       // One failed submit must not sink the batch: mark that task failed and
       // keep going. mapLimit preserves input order, so the report is stable.
+      const needsPerPromptEnv = seed && seed.kind === 'local' && !dbEnvId(envArg);
       const results = await mapLimit(prompts, 4, async (prompt) => {
+        let promptEnv = sharedBatchEnv;
         const id = store.createTask({
           prompt,
           model: agent ? null : opts.model,
           agent,
           agentModel: opts.agentModel,
-          environmentId: dbEnvId(envArg),
+          environmentId: needsPerPromptEnv ? null : dbEnvId(promptEnv),
           systemInstruction: opts.system,
           tag,
           kind: opts.plan ? 'plan' : 'task',
@@ -1222,17 +1437,21 @@ addSourceOptions(batch)
           ...sourceColumns(src, attached.record),
         });
         try {
+          if (needsPerPromptEnv) {
+            promptEnv = await uploadSeedArchive(seed, 'remote', seedArchive);
+          }
           const r = await gemini.submit(prompt, {
             model: opts.model,
             agent,
             agentModel: opts.agentModel,
-            environment: envArg,
+            environment: promptEnv,
             systemInstruction: opts.system,
             collaborativePlanning: planning,
             thinkingLevel: cfg.thinkingLevel,
             maxOutputTokens: cfg.maxOutputTokens,
             ...sourceArgs(src, attached.items),
           });
+          if (!r.environmentId && dbEnvId(promptEnv)) r.environmentId = dbEnvId(promptEnv);
           recordSubmitResult(id, r);
           return {
             id,
@@ -1451,12 +1670,12 @@ addWatchStreamOptions(
         if (cmd.getOptionValueSource('model') === 'cli') {
           throw new Error('--model cannot follow up an antigravity task; use --agent-model to change its model');
         }
-        gemini.validateAgentModel(opts.agentModel, parent.agent);
+        const agentModel = gemini.validateAgentModel(opts.agentModel || parent.agent_model || undefined, parent.agent);
         if (opts.env !== undefined && !String(opts.env).trim()) {
           throw new Error('--env requires a value (remote, an environment_id, or none)');
         }
-        const agentModel = opts.agentModel || parent.agent_model || undefined;
         const envArg = opts.env !== undefined ? String(opts.env).trim() : parent.environment_id || 'remote';
+        const seed = resolveSeed(opts.seed, opts.seedPath, envArg, seedOptsFromCmd(opts, cmd));
         resolveModelConfig(opts, null, parent.agent);
         const src = storedSources(parent);
         if (opts.dryRun) {
@@ -1467,23 +1686,25 @@ addWatchStreamOptions(
               agent: parent.agent,
               ...(agentModel ? { agent_model: agentModel } : {}),
               ...(envArg ? { environment: envArg } : {}),
+              ...previewSeed(seed),
               kind: 'followup',
               parent_id: parent.id,
               previous_interaction_id: parent.interaction_id,
               input: text,
               ...sources.preview(src),
             },
-            () => console.log(dryRunSpend(parent.agent, 1, false, src, { agentModel, env: envArg }))
+            () => console.log(dryRunSpend(parent.agent, 1, false, src, { agentModel, env: envArg, seed }))
           );
           return;
         }
         warnExpiredUploads(parent);
-        await confirmSpend(parent.agent, 1, opts, false, src, { agentModel, env: envArg });
+        await confirmSpend(parent.agent, 1, opts, false, src, { agentModel, env: envArg, seed });
+        const effectiveEnv = await prepareSeedEnvironment(seed, envArg);
         id = store.createTask({
           prompt: text,
           agent: parent.agent,
           agentModel,
-          environmentId: dbEnvId(envArg),
+          environmentId: dbEnvId(effectiveEnv),
           tag: parent.tag,
           kind: 'followup',
           parentId: parent.id,
@@ -1496,7 +1717,7 @@ addWatchStreamOptions(
           {
             agent: parent.agent,
             agentModel,
-            environment: envArg,
+            environment: effectiveEnv,
             previousInteractionId: parent.interaction_id,
             ...sourceArgs(src),
           },
@@ -1507,8 +1728,18 @@ addWatchStreamOptions(
         return;
       }
 
-      if (opts.agentModel || opts.env !== undefined) {
-        throw new Error('--agent-model and --env apply only when following up an antigravity task');
+      if (
+        opts.agentModel ||
+        opts.env !== undefined ||
+        opts.seed !== undefined ||
+        opts.seedPath !== undefined ||
+        (opts.seedExclude && opts.seedExclude.length) ||
+        opts.seedGitignore ||
+        cmd.getOptionValueSource('seedOverwrite') === 'cli'
+      ) {
+        throw new Error(
+          '--agent-model, --env, --seed, --seed-path, --seed-exclude, --seed-gitignore, and --seed-overwrite apply only when following up an antigravity task'
+        );
       }
       const model = opts.model || parent.model || gemini.DEFAULT_MODEL;
       const cfg = resolveModelConfig(opts, model, null);
@@ -1796,6 +2027,53 @@ program
 
 // --- export ---------------------------------------------------------------
 
+function emptyUsageTotals() {
+  return { input_tokens: 0, output_tokens: 0, thought_tokens: 0, cached_tokens: 0, total_tokens: 0 };
+}
+
+function addUsageTotals(acc, u) {
+  acc.input_tokens += u.input_tokens;
+  acc.output_tokens += u.output_tokens;
+  acc.thought_tokens += u.thought_tokens;
+  acc.cached_tokens += u.cached_tokens;
+  acc.total_tokens += u.total_tokens;
+}
+
+function continuationRollup(task) {
+  if (!task || task.kind !== 'continuation') return null;
+  const rev = [task];
+  const seen = new Set([task.id]);
+  let cur = task;
+  // Bound traversal so a corrupt parent chain cannot loop endlessly.
+  while (
+    cur.kind === 'continuation' &&
+    cur.parent_id &&
+    !seen.has(cur.parent_id) &&
+    rev.length <= MAX_CONTINUATION_HOPS + 1
+  ) {
+    seen.add(cur.parent_id);
+    const parent = store.getTask(cur.parent_id);
+    if (!parent) break;
+    rev.push(parent);
+    cur = parent;
+  }
+  const chain = rev.reverse();
+  const totals = emptyUsageTotals();
+  let hasUsage = false;
+  for (const hop of chain) {
+    const u = gemini.normalizeUsage(hop.usage);
+    if (!u) continue;
+    hasUsage = true;
+    addUsageTotals(totals, u);
+  }
+  return {
+    root_id: chain[0].id,
+    hops: chain.length,
+    hop_ids: chain.map((h) => h.id),
+    usage: hasUsage ? totals : null,
+  };
+}
+
 // Collect many finished results into one document -- the "gather" that pairs
 // with `batch`'s "scatter". Where `get` prints one result at a time, `export`
 // concatenates a whole tag (or status) under prompt headings, to stdout or a
@@ -1851,6 +2129,7 @@ program
     if (opts.format === 'json') {
       output = JSON.stringify(
         rows.map((t) => {
+          const rollup = continuationRollup(t);
           const row = {
             id: t.id,
             tag: t.tag,
@@ -1860,6 +2139,7 @@ program
             prompt: t.prompt,
             result: t.result,
             created_at: t.created_at,
+            ...(rollup ? { continuation: rollup } : {}),
           };
           const images = exportImages(t);
           if (images.length) row.images = images;
@@ -2516,7 +2796,195 @@ program
     }
   });
 
+// --- seed -----------------------------------------------------------------
+
+async function resolveSeedTarget(target) {
+  const raw = String(target == null ? '' : target).trim();
+  if (!raw) throw new Error('target task id or sandbox environment id is required');
+  if (raw.startsWith('environments/')) {
+    const envId = raw.slice('environments/'.length);
+    if (!envId || !/^[A-Za-z0-9._-]+$/.test(envId)) {
+      throw new Error(`invalid sandbox environment target '${raw}'`);
+    }
+    return { envId, taskId: null };
+  }
+  let task = store.getTask(raw);
+  if (task) {
+    if (!task.environment_id && task.interaction_id && (!isDone(task.status) || gemini.isAntigravityAgent(task.agent))) {
+      await refresh(task);
+      task = store.getTask(task.id);
+    }
+    if (!task.environment_id) {
+      throw new Error(`Task ${task.id} has no sandbox environment_id (run with --agent antigravity and --env)`);
+    }
+    return { envId: task.environment_id, taskId: task.id };
+  }
+  if (/^[A-Za-z0-9._-]+$/.test(raw)) {
+    return { envId: raw, taskId: null };
+  }
+  throw new Error(`invalid seed target '${raw}': provide a task id or sandbox environment id`);
+}
+
+program
+  .command('seed')
+  .argument('<target>', 'task id (with an environment_id) or sandbox environment id')
+  .argument('<source>', 'local file or directory to upload into the sandbox')
+  .option('--path <sandbox-dir>', 'target directory inside the sandbox (default: /workspace)')
+  .option('--exclude <glob>', 'extra directory or file glob to exclude (repeatable)', (v, l) => (l || []).concat(v))
+  .option('--gitignore', 'respect .gitignore rules when packing a directory')
+  .option('--overwrite', 'overwrite existing files in the sandbox (default)')
+  .option('--no-overwrite', 'fail with 409 Conflict instead of overwriting existing sandbox files')
+  .option('--dry-run', 'inspect and show what would be uploaded without uploading')
+  .option('--json', 'machine-readable output')
+  .description('upload a local file or directory into an existing sandbox environment')
+  .action(async (targetArg, source, opts, cmd) => {
+    try {
+      const { envId, taskId } = await resolveSeedTarget(targetArg);
+      const seed = resolveSeed(source, opts.path, envId, {
+        exclude: opts.exclude,
+        gitignore: opts.gitignore,
+        overwrite: opts.overwrite,
+        explicitOverwrite: cmd.getOptionValueSource('overwrite') === 'cli',
+      });
+      if (seed.kind !== 'local') {
+        throw new Error('gemcatch seed only accepts local files or directories, not git repository URLs');
+      }
+      if (opts.dryRun) {
+        emit(
+          opts.json,
+          {
+            environment_id: envId,
+            ...(taskId ? { task_id: taskId } : {}),
+            source: seed.source,
+            target: seed.target,
+            file_count: seed.fileCount,
+            bytes: seed.rawBytes,
+            overwrite: seed.overwrite,
+            ...(seed.gitignore ? { gitignore: true } : {}),
+            dry_run: true,
+          },
+          () => {
+            const noun = seed.fileCount === 1 ? 'file' : 'files';
+            const flags = [
+              ...(seed.gitignore ? ['.gitignore'] : []),
+              seed.overwrite ? 'overwrite' : 'no-overwrite',
+            ].join(', ');
+            const dest = taskId ? `${envId} (task ${taskId}):${seed.target}` : `${envId}:${seed.target}`;
+            console.log(
+              `Would seed ${seed.source} -> ${dest} (${seed.fileCount} ${noun}, ${sources.size(seed.rawBytes)}, ${flags}). Nothing uploaded (--dry-run).`
+            );
+          }
+        );
+        return;
+      }
+      const archive = tar.packDirectory(seed.source, { exclude: seed.exclude, gitignore: seed.gitignore });
+      console.error(
+        edim(`Seeding ${archive.fileCount} file(s) (${sources.size(archive.bytes)} archive) into ${envId}:${seed.target}...`)
+      );
+      await gemini.uploadEnvironmentFile(envId, seed.remotePath, archive.buffer, {
+        extract: true,
+        overwrite: seed.overwrite,
+      });
+      emit(
+        opts.json,
+        {
+          environment_id: envId,
+          ...(taskId ? { task_id: taskId } : {}),
+          source: seed.source,
+          target: seed.target,
+          file_count: archive.fileCount,
+          raw_bytes: archive.rawBytes,
+          archive_bytes: archive.bytes,
+          overwrite: seed.overwrite,
+        },
+        () => {
+          const noun = archive.fileCount === 1 ? 'file' : 'files';
+          const dest = taskId ? `${envId} (task ${taskId}):${seed.target}` : `${envId}:${seed.target}`;
+          console.log(
+            `Seeded ${archive.fileCount} ${noun} (${sources.size(archive.rawBytes)} raw, ${sources.size(archive.bytes)} archive) into ${dest}.`
+          );
+        }
+      );
+    } catch (err) {
+      die(err);
+    }
+  });
+
 // --- stats ----------------------------------------------------------------
+
+function summarizeTokenSpend(usageRows) {
+  const overall = { tasks: 0, ...emptyUsageTotals() };
+  const byModel = new Map();
+  let pricedTasks = 0;
+  let unpricedTasks = 0;
+  let totalUsd = 0;
+
+  for (const row of usageRows || []) {
+    const usage = gemini.normalizeUsage(row.usage);
+    if (!usage) continue;
+    overall.tasks += 1;
+    addUsageTotals(overall, usage);
+
+    // Deep Research is billed per task in estimated_spend, not per token.
+    if (row.agent && !gemini.isAntigravityAgent(row.agent)) continue;
+
+    const effectiveModel = row.agent ? row.agent_model || gemini.DEFAULT_MODEL : row.model || gemini.DEFAULT_MODEL;
+    const cost = gemini.estimateTokenCost(effectiveModel, row.usage);
+    const price = gemini.modelTokenPrice(effectiveModel);
+    const stripped = String(effectiveModel).replace(/^models\//, '');
+    const dep = gemini.DEPRECATED_AGENT_MODELS && gemini.DEPRECATED_AGENT_MODELS[stripped];
+    const modelKey = (cost && cost.model) || (dep && dep.replacement) || stripped;
+
+    let entry = byModel.get(modelKey);
+    if (!entry) {
+      entry = {
+        model: modelKey,
+        tasks: 0,
+        ...emptyUsageTotals(),
+        usd: 0,
+        pricedTasks: 0,
+        free_tier: cost ? cost.free_tier : price ? price.freeTier : null,
+      };
+      byModel.set(modelKey, entry);
+    }
+    entry.tasks += 1;
+    addUsageTotals(entry, usage);
+    if (cost) {
+      entry.pricedTasks += 1;
+      entry.usd += cost.usd;
+      pricedTasks += 1;
+      totalUsd += cost.usd;
+    } else {
+      unpricedTasks += 1;
+    }
+  }
+
+  if (!overall.tasks) return null;
+  const models = [...byModel.values()]
+    .sort((a, b) => a.model.localeCompare(b.model))
+    .map((m) => ({
+      model: m.model,
+      tasks: m.tasks,
+      input_tokens: m.input_tokens,
+      output_tokens: m.output_tokens,
+      thought_tokens: m.thought_tokens,
+      cached_tokens: m.cached_tokens,
+      total_tokens: m.total_tokens,
+      estimated_usd: m.pricedTasks ? Number(m.usd.toFixed(6)) : null,
+      free_tier: m.free_tier,
+    }));
+
+  const token_spend = models.length
+    ? {
+        estimated_usd: pricedTasks ? Number(totalUsd.toFixed(6)) : null,
+        priced_tasks: pricedTasks,
+        unpriced_tasks: unpricedTasks,
+        by_model: models,
+      }
+    : null;
+
+  return { token_usage: overall, token_spend };
+}
 
 program
   .command('stats')
@@ -2530,9 +2998,12 @@ program
     // Priced from the runs that actually reached the server, not from every
     // attempt: a submit that failed before it left the machine cost nothing.
     const spend = estimatedSpend(store.billedAgentCounts());
+    const tokenSummary = summarizeTokenSpend(store.usageRows());
+    const token_usage = tokenSummary ? tokenSummary.token_usage : null;
+    const token_spend = tokenSummary ? tokenSummary.token_spend : null;
     emit(
       opts.json,
-      { db: store.DB_PATH, total, by_status: rows, by_agent: agents, by_kind: kinds, estimated_spend: spend },
+      { db: store.DB_PATH, total, by_status: rows, by_agent: agents, by_kind: kinds, estimated_spend: spend, token_usage, token_spend },
       () => {
         console.log(`Store: ${store.DB_PATH}`);
         console.log(`Tasks: ${total}`);
@@ -2558,6 +3029,30 @@ program
             `Estimated spend: $${spend.low.toFixed(2)}–$${spend.high.toFixed(2)} across ${spend.tasks} billed task(s)` +
               ` (preview rates, subject to change)${rest}.`
           );
+        }
+        if (token_usage) {
+          console.log(
+            `Token usage: ${token_usage.total_tokens} total` +
+              ` (${token_usage.input_tokens} in, ${token_usage.output_tokens} out` +
+              (token_usage.thought_tokens ? `, ${token_usage.thought_tokens} thought` : '') +
+              (token_usage.cached_tokens ? `, ${token_usage.cached_tokens} cached` : '') +
+              `) across ${token_usage.tasks} task(s).`
+          );
+        }
+        if (token_spend) {
+          const parts = [];
+          if (token_spend.estimated_usd != null) {
+            parts.push(`$${token_spend.estimated_usd.toFixed(6)} across ${token_spend.priced_tasks} priced task(s) (standard paid-tier rates)`);
+          } else {
+            parts.push('unknown');
+          }
+          if (token_spend.unpriced_tasks) parts.push(`${token_spend.unpriced_tasks} unpriced`);
+          console.log(`Token spend: ${parts.join(', ')}.`);
+          for (const m of token_spend.by_model) {
+            const usdText = m.estimated_usd != null ? `$${m.estimated_usd.toFixed(6)}` : 'unpriced';
+            const tier = m.free_tier === true ? ' (free tier available)' : '';
+            console.log(`  ${m.model.padEnd(24)} ${String(m.tasks).padStart(3)} task(s)  ${m.total_tokens} tok  ${usdText}${tier}`);
+          }
         }
       }
     );

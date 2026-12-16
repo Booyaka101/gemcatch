@@ -87,6 +87,7 @@ This week in AI: ...
 | `gemcatch followup <id> "<instruction>"` | Sends a follow-up question on a completed task or report (plain model for Deep Research; keeps `agent` and `environment` on Antigravity). |
 | `gemcatch continue <id>` | Resumes a paused `requires_continuation` Long Decode task using its `continuation_token`. |
 | `gemcatch artifacts <id>` | Downloads generated files or `.tar` snapshots from an Antigravity sandbox environment. |
+| `gemcatch seed <target> <source>` | Uploads a local file or directory into an existing Antigravity sandbox (`task-id`, `env-id`, or `environments/<id>`). |
 | `gemcatch list` | All tasks, newest first: id, age, status, prompt. Plan and follow-up chains are indented under their root. |
 | `gemcatch export` | Concatenates finished results, each under its prompt, to stdout or a file (Markdown or JSON). |
 | `gemcatch digest` | Feeds a tag's completed results through one Gemini call into a single summary. |
@@ -96,7 +97,7 @@ This week in AI: ...
 | `gemcatch cancel <id>` | Asks the API to stop an in-flight task. |
 | `gemcatch rm <ids...>` | Forgets tasks locally. `--remote` deletes them server-side too. |
 | `gemcatch prune` | Drops finished tasks older than `--days` (default 30). |
-| `gemcatch stats` | Where the store lives, what's in it, and what the agent runs have plausibly cost. |
+| `gemcatch stats` | Where the store lives, task counts, Deep Research spend bands, and estimated model/Antigravity token spend. |
 
 Useful flags:
 
@@ -107,8 +108,13 @@ Useful flags:
 | `--thinking-level <level>` | `research`, `batch`, `followup`, `continue` | Reasoning depth: `low`, `medium`, `high` (`xhigh` on `gemini-4-hydrogen` and `gemini-4-neon`; `minimal` on older 3.x models). |
 | `--max-output-tokens <n>` | `research`, `batch`, `followup`, `continue` | Maximum output tokens (`1` to `1048576`). Values over `65536` enable multi-hop Long Decode. |
 | `-a, --agent <id>` | `research`, `batch` | Submit to a [research or coding agent](#research-agents) instead of a model. Mutually exclusive with `--model`. |
-| `--agent-model <id>` | `research`, `batch`, `followup` | Override model on `--agent antigravity` (`gemini-4-hydrogen`, `gemini-4-carbon`, `gemini-4-argon`, `gemini-4-neon`, `gemini-3.8-flash`, `gemini-3.6-flash`, `gemini-3.5-flash-lite`). |
+| `--agent-model <id>` | `research`, `batch`, `followup` | Override model on `--agent antigravity` (`gemini-4-hydrogen`, `gemini-4-carbon`, `gemini-4-neon`, `gemini-3.8-flash`, `gemini-3.6-flash`, `gemini-3.5-flash-lite`). |
 | `--env <remote\|id>` | `research`, `batch`, `followup` | Sandbox environment for Antigravity runs (`remote`, an existing `environment_id`, or `none`). |
+| `--seed <path\|url>` | `research`, `batch`, `followup` | Seed an Antigravity sandbox workspace from a local path or `https://` Git repository URL. |
+| `--seed-path <dir>` | `research`, `batch`, `followup` | Target directory inside the sandbox for `--seed` (default `/workspace`). |
+| `--seed-exclude <glob>` | `research`, `batch`, `followup` | Additional directory or file glob to exclude when seeding a local path (repeatable). |
+| `--seed-gitignore` | `research`, `batch`, `followup` | Respect nested `.gitignore` rules when seeding a local directory. |
+| `--seed-overwrite` / `--no-seed-overwrite` | `research`, `batch`, `followup` | Overwrite existing sandbox files when seeding (default), or fail with `409 Conflict` if target files already exist. |
 | `--plan` | `research`, `batch` | Ask Deep Research for a [research plan](#see-the-plan-before-you-pay-for-the-run) first, to refine and approve. |
 | `--attach <path\|url>` | `research`, `batch` | Attach a PDF, Office doc, OpenDocument, CSV, image, audio, video, or YouTube URL ([your own data](#research-over-your-own-data)). Repeatable. |
 | `--pages <start-end>` | `research`, `batch` | Page or slide range for PDF, Word, and presentation attachments (e.g. `1-10`). |
@@ -128,9 +134,12 @@ Useful flags:
 | `-w, --watch` | `research`, `batch`, `followup`, `continue` | Submit and wait (`research -w` streams thoughts over SSE to stderr; `continue -w` auto-continues further hops). |
 | `--stream` / `--no-stream` | `research`, `watch`, `followup`, `continue` | Stream SSE events with `last_event_id` resume (default for interactive `-w`/`watch`), or force polling with `--no-stream`. |
 | `--continue` | `watch` | Auto-continue paused `requires_continuation` hops until finished. |
-| `--path <dir>` | `artifacts` | Remote file or directory subpath inside the sandbox to download. |
+| `--path <dir>` | `artifacts`, `seed` | Remote file or directory subpath inside the sandbox to download or seed. |
 | `--recursive` | `artifacts` | Recursively download sandbox directories as a `.tar` snapshot. |
 | `--out <dir>` | `artifacts` | Destination directory, file path, or `.tar` output filename. |
+| `--exclude <glob>` | `seed` | Extra directory or file glob to exclude when seeding (repeatable). |
+| `--gitignore` | `seed` | Respect nested `.gitignore` rules when packing a directory for `seed`. |
+| `--overwrite` / `--no-overwrite` | `seed` | Overwrite existing sandbox files (default), or fail with `409 Conflict` on collision. |
 | `--separator <str>` | `batch` | Split the file on this delimiter line for multi-line prompts. |
 | `-i, --interval <s>` | `watch`, `daemon` | Poll rate in seconds; must be > 0. Default 10s for `watch`, 300s for `daemon`. |
 | `--exit-when-idle` | `daemon` | Stop once nothing is left in flight. |
@@ -139,7 +148,7 @@ Useful flags:
 | `--format <md\|json>` | `export` | Output format. Default `md`. |
 | `-o, --out <file>` | `export` | Write to a file instead of stdout. |
 | `--include-plans` | `export` | Also emit a chain's plan turns, not just its report. |
-| `--dry-run` | `research`, `batch`, `refine`, `approve`, `followup`, `continue`, `prune` | Show what would go, including the projected agent spend. Submits and deletes nothing. |
+| `--dry-run` | `research`, `batch`, `refine`, `approve`, `followup`, `continue`, `seed`, `prune` | Show what would go, including the projected agent spend or seed payload. Submits, uploads, and deletes nothing. |
 | `--raw` | `get` | Dump the raw interaction JSON. |
 
 IDs are the first 8 characters of a UUID. Any unique prefix works, so `gemcatch get 8f3a` is fine.
@@ -270,6 +279,8 @@ That's the chain above: one plan, one refinement, one run, three tasks at the sa
 - Only runs that **reached the server** are priced. A submit that failed before it left the machine (bad key, rejected agent id) is still counted under "Agent runs" as an attempt, but it costs nothing and isn't billed.
 - An agent with **no published band** totals to `unknown`, never to `$0.00`. Quoting zero for a run that costs real money is the one thing a spend guard must not do.
 
+For model runs and Antigravity runs that return token `usage` metadata, `gemcatch stats` (and `stats --json`) also reports `Token usage` totals and `Token spend` at standard paid-tier per-token rates (including cached-token discounts and thinking tokens, and mapping legacy `gemini-4-argon` rows to `gemini-4-carbon`). Deep Research runs are excluded from `token_spend` because they are billed per task, and rows with unknown models or total-only counts without an input/output breakdown are tallied as `unpriced`.
+
 `list` shows the chain as one thing, and `export` follows it to the report:
 
 ```console
@@ -337,9 +348,29 @@ $ gemcatch artifacts c90f2e11 --recursive --out ./sandbox-out
 Extracted 2 file(s) to ./sandbox-out:
   bench.py (1842 bytes)
   results.json (412 bytes)
+
+$ gemcatch research "Fix failing unit tests" -a antigravity --seed ./my-app -w
+Seed: ./my-app -> /workspace (18 files, 42.1 KB)
+Agent antigravity-preview-09-2026 (model: gemini-4-hydrogen, env: remote): token-billed at model rates (no per-task price band; remote sandbox unbilled during preview) (preview rates, subject to change).
+Submit? [y/N] y
+Creating remote sandbox environment...
+Seeding 18 file(s) -> /workspace...
+Task d12a4b01 submitted.
+
+$ gemcatch followup d12a4b01 "Use these updated fixtures" --seed ./fixtures/edge.json --seed-path /workspace/tests --yes
+
+$ gemcatch seed d12a4b01 ./extra.json --path /workspace/tests --no-overwrite
 ```
 
-Use `--agent-model` to pick from `gemini-4-hydrogen` (default), `gemini-4-carbon`, `gemini-4-argon`, `gemini-4-neon`, `gemini-3.8-flash`, `gemini-3.6-flash`, or `gemini-3.5-flash-lite`. `--env` defaults to `remote` on new Antigravity runs (and can take an existing `environment_id` or `none`). Live SSE streaming in `research -w` and `watch <id>` prints thought summaries and active tool-step status lines to stderr so `> report.md` captures only the final output, stores `last_event_id` checkpoints in SQLite, and automatically checks status and reconnects if a stream drops before completion. Pass `--no-stream` to fall back to interval polling.
+Use `--agent-model` to pick from `gemini-4-hydrogen` (default), `gemini-4-carbon`, `gemini-4-neon`, `gemini-3.8-flash`, `gemini-3.6-flash`, or `gemini-3.5-flash-lite` (deprecated `gemini-4-argon` maps to `gemini-4-carbon` with a notice on stderr). `--env` defaults to `remote` on new Antigravity runs (and can take an existing `environment_id` or `none`).
+
+Use `--seed <path|url>` with `--seed-path <sandbox-dir>` (default `/workspace`) to populate a sandbox before the first turn or add files onto an existing `--env <id>`:
+
+- **Local files or directories (`--seed ./dir`)**: packed into a `.tar.gz` archive (excluding `.git`, `node_modules`, `.venv`, and `__pycache__` by default, plus any `--seed-exclude` globs and optional nested `.gitignore` rules via `--seed-gitignore`, bounded by `GEMCATCH_SEED_MAX_BYTES`) and extracted into `--seed-path` via `/upload/v1beta/environments/{id}/files/{path}?extract=true&overwrite=true` (pass `--no-seed-overwrite` to fail with `409 Conflict` instead of overwriting existing sandbox files).
+- **Standalone seeding (`gemcatch seed <target> <source>`)**: uploads a local file or directory directly into an existing sandbox without submitting a turn. `<target>` accepts a task ID (with an `environment_id`), a raw `env_...` ID, or `environments/<id>`, and supports `--path`, `--exclude`, `--gitignore`, `--overwrite` / `--no-overwrite`, `--dry-run`, and `--json`.
+- **Git repository URL (`--seed https://github.com/org/repo`)**: initializes a fresh sandbox environment directly with a `repository` source at `--seed-path` (cannot be combined with an existing `--env <id>`).
+
+Live SSE streaming in `research -w` and `watch <id>` prints thought summaries and active tool-step status lines to stderr so `> report.md` captures only the final output, stores `last_event_id` checkpoints in SQLite, and automatically checks status and reconnects if a stream drops before completion. Pass `--no-stream` to fall back to interval polling.
 
 `gemcatch artifacts <id>` downloads from the Environment Files endpoint (`/v1beta/environments/{envId}/files`), saving single raw files (`--path results.json --out ./results.json`) or validating and unpacking `.tar` archives cleanly while rejecting symlinks, absolute paths, and `..` traversal entries.
 
@@ -365,7 +396,7 @@ Task c10f8a21 submitted (continues 9a4b12f0).
 ...
 ```
 
-`continue` passes `previous_interaction_id` and `continuation_token` with the parent's model, system instruction, and generation settings, and prepends the earlier hops' partial output when the continuation finishes. `--max-output-tokens` applies to model runs only and is refused with `--agent`. You can also opt a running or paused task into automatic hop continuation with `gemcatch watch <id> --continue`.
+`continue` passes `previous_interaction_id` and `continuation_token` with the parent's model, system instruction, and generation settings, and prepends the earlier hops' partial output when the continuation finishes. `--max-output-tokens` applies to model runs only and is refused with `--agent`. You can also opt a running or paused task into automatic hop continuation with `gemcatch watch <id> --continue`. When exporting with `gemcatch export --format json`, continuation rows include a `continuation` rollup object (`root_id`, `hops`, `hop_ids`, and summed `usage` across all hops).
 
 ## Research over your own data
 
@@ -524,6 +555,7 @@ Transient failures are retried with exponential backoff and full jitter, honouri
 | `GEMCATCH_MAX_RETRIES` | Extra attempts on a transient failure. Default `4`. `0` disables retries. |
 | `GEMCATCH_WATCH_MAX_FAILS` | Consecutive poll failures before `watch`/`batch -w` give up. Default `10`. |
 | `GEMCATCH_MAX_STREAM_RECONNECTS` | Consecutive empty SSE drops before a stream gives up. Default `5`. |
+| `GEMCATCH_SEED_MAX_BYTES` | Maximum local `--seed` input size in bytes before packing. Default `104857600` (100 MiB). |
 | `GEMCATCH_BASE_URL` | Override the API endpoint (proxy/gateway/testing). |
 | `GEMCATCH_FORCE_REST` | `1` bypasses the SDK and uses raw `fetch`. |
 | `NO_COLOR` | Disable colour output. |
@@ -538,6 +570,16 @@ npm test
 ```
 
 **The tests need no API key and no network.** They run the real CLI as a subprocess against a mock Interactions API on localhost, covering every command, the failure paths, and schema migration. See [CONTRIBUTING.md](CONTRIBUTING.md) for the layout and for the API gotchas worth knowing before touching `gemini.js`.
+
+For live verification against Google's APIs (requires `GEMINI_API_KEY` or `GOOGLE_API_KEY`):
+
+```bash
+npm run test:live -- --dry-run                       # preview planned scenarios (no key needed)
+npm run test:live -- --yes                           # run all live smoke suites
+npm run test:live -- --yes --suite seed --free-only  # run one suite with free-tier models only
+```
+
+Supported `--suite` values: `all`, `seed`, `stream`, `model`, `long-decode`, and `media`. Missing API keys fail upfront with exit code `2`.
 
 ## Contributing
 

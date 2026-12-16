@@ -22,6 +22,7 @@
   },
   "scripts": {
     "test": "node test-offline.js",
+    "test:live": "node test-live-smoke.js",
     "prepublishOnly": "npm test"
   },
   "keywords": [
