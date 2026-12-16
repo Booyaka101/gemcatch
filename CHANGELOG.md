@@ -7,6 +7,77 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-16
+
+### Added
+
+- **Antigravity sandbox workspace seeding (`--seed`, `--seed-path`).**
+  - Added `--seed <path|url>`, `--seed-path <sandbox-dir>` (default `/workspace`),
+    and repeatable `--seed-exclude <glob>` to `research`, `batch`, and `followup`
+    when using `--agent antigravity`.
+  - Local directories and files are inspected upfront (rejecting missing inputs,
+    empty directories, escaping symlinks, and oversized trees before spend
+    confirmation), packed into a `.tar.gz` archive, and extracted via
+    `PUT /upload/v1beta/environments/{envId}/files/{path}?extract=true&overwrite=true`
+    into either a newly created environment (`POST /v1beta/environments`) or an
+    existing sandbox passed via `--env <env_id>`.
+  - `https://` Git repository URLs serialize as `environment.sources`
+    (`type: 'repository'`) on a new Antigravity environment. Repo credentials in
+    URLs are masked in `--dry-run`, spend prompts, and errors, and combining a
+    repo URL with an existing `--env <id>` is rejected before spend confirmation.
+  - Added `--seed-gitignore` and `--seed-overwrite` / `--no-seed-overwrite` on
+    `research`, `batch`, and `followup` (forwarding explicit `overwrite` flags
+    on REST and SDK environment uploads, and surfacing `409 Conflict` collisions
+    with a `--seed-overwrite` / `--overwrite` hint).
+- **Standalone `gemcatch seed <target> <source>` command (`index.js`).**
+  - Uploads a local file or directory directly into an existing sandbox
+    environment resolved from a task ID (refreshing missing `environment_id`
+    when needed), raw `env_...` ID, or `environments/<id>`.
+  - Supports `--path`, repeatable `--exclude`, `--gitignore`, `--overwrite` /
+    `--no-overwrite`, `--dry-run`, and `--json`.
+- **Token spend estimation in `stats` and continuation rollups in `export` (`gemini.js`, `db.js`, `index.js`).**
+  - Added `MODEL_TOKEN_PRICES`, `modelTokenPrice()`, `normalizeUsage()`, and
+    `estimateTokenCost()` in `gemini.js` (with `gemini-4-argon` mapped to
+    `gemini-4-carbon` and 2026/2027 Flash rollover), plus `usageRows()` in
+    `db.js`.
+  - `gemcatch stats` (and `stats --json`) now reports `token_usage` and
+    `token_spend` across model and Antigravity runs (excluding Deep Research
+    runs priced per task, and marking total-only or unknown-model rows as
+    unpriced).
+  - `gemcatch export --format json` attaches `continuation: { root_id, hops,
+    hop_ids, usage }` to continuation rows, summing usage across all hops in
+    the chain.
+- **Live smoke test runner (`test-live-smoke.js`, `package.json`).**
+  - Added `npm run test:live` (`node test-live-smoke.js`) with `--dry-run`,
+    `--suite <all|seed|model|stream|long-decode|media>`, `--yes` (or
+    `GEMCATCH_LIVE_SMOKE=1`), `--free-only`, and an upfront API key guard
+    (exit code `2` when missing).
+- **Pure-Node directory tar packer (`tar.js`).**
+  - Added `packDirectory()` and `inspectDirectory()` with POSIX path
+    normalization, PAX (`x`) long-path header support, symlink escape checks,
+    default excludes (`.git`, `node_modules`, `.venv`, `__pycache__`) with explicit
+    override support, optional nested `.gitignore` filtering (`opts.gitignore`,
+    default `false`), and size limits bounded by `GEMCATCH_SEED_MAX_BYTES`
+    (default 100 MiB).
+- **Environments API create and upload support (`gemini.js`).**
+  - Configured `sdkClient()` with `httpOptions: { apiVersion: 'v1beta' }` so
+    `@google/genai` environment calls hit `/v1beta` instead of the client's
+    default `/v1` path, and extended `sdkEnvironments()` across create, upload,
+    and download operations.
+  - Added `createEnvironment()`, `uploadEnvironmentFile()`, `environmentUrls()`,
+    and `repository` source construction in `buildCreateBody()`.
+
+### Changed
+
+- **Updated `ANTIGRAVITY_MODELS` for the 2026-12-15 deprecation (`gemini.js`, `README.md`).**
+  - Removed `gemini-4-argon` from `ANTIGRAVITY_MODELS`, leaving six active
+    models (`gemini-4-hydrogen`, `gemini-4-carbon`, `gemini-4-neon`,
+    `gemini-3.8-flash`, `gemini-3.6-flash`, `gemini-3.5-flash-lite`).
+  - Passing `--agent-model gemini-4-argon` now emits a one-line deprecation
+    notice on stderr (unless `--quiet` is set) and routes to `gemini-4-carbon`.
+- Updated `validateAgentAttachments()` in `sources.js` to mention `--seed` when
+  users try `--attach` with unsupported project inputs on Antigravity runs.
+
 ## [0.11.0] - 2026-12-09
 
 ### Added
