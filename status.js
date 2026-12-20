@@ -40,4 +40,8 @@ function isResumable(status) {
   return RESUMABLE_SET.has(status);
 }
 
-module.exports = { PENDING, TERMINAL, RESUMABLE, ACTIVE, isDone, isSuccess, isResumable };
+function isInFlight(status) {
+  return Boolean(status) && !DONE_SET.has(status);
+}
+
+module.exports = { PENDING, TERMINAL, RESUMABLE, ACTIVE, isDone, isSuccess, isResumable, isInFlight };

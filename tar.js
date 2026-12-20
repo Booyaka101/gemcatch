@@ -2,6 +2,7 @@
 
 const fs = require('fs');
 const path = require('path');
+const crypto = require('crypto');
 const zlib = require('zlib');
 
 const BLOCK_SIZE = 512;
@@ -682,6 +683,19 @@ function inspectDirectory(rootPath, opts) {
   };
 }
 
+// Deterministic content hash over the exact file set walkTarget would pack,
+// so content-addressed task memoization notices edits to any seeded file.
+function hashDirectory(rootPath, opts) {
+  const res = walkTarget(rootPath, opts);
+  const sorted = [...res.files].sort((a, b) => (a.relPosix < b.relPosix ? -1 : a.relPosix > b.relPosix ? 1 : 0));
+  const outer = crypto.createHash('sha256');
+  for (const f of sorted) {
+    const fileHash = crypto.createHash('sha256').update(fs.readFileSync(f.fullPath)).digest('hex');
+    outer.update(`${f.relPosix}\0${f.size}\0${fileHash}\n`);
+  }
+  return outer.digest('hex');
+}
+
 // Walks a file or directory safely, normalizing POSIX paths and packing via
 // pack() (gzipped by default for environment upload).
 function packDirectory(rootPath, opts) {
@@ -725,5 +739,6 @@ module.exports = {
   extract,
   pack,
   inspectDirectory,
+  hashDirectory,
   packDirectory,
 };

@@ -10,6 +10,7 @@ const store = require('./db');
 const gemini = require('./gemini');
 const sources = require('./sources');
 const tar = require('./tar');
+const verifyMod = require('./verify');
 const { TERMINAL, RESUMABLE, ACTIVE, PENDING, isDone, isSuccess, isResumable } = require('./status');
 
 const DEFAULT_POLL_MS = Number(process.env.GEMCATCH_POLL_MS) || 10000;
@@ -115,13 +116,8 @@ function withSources(text, citations, images) {
 // defensively: a corrupt row degrades to "none", never a crash in the middle of
 // printing a result.
 function parseList(raw) {
-  if (!raw) return null;
-  try {
-    const v = JSON.parse(raw);
-    return Array.isArray(v) && v.length ? v : null;
-  } catch (_) {
-    return null;
-  }
+  const v = verifyMod.parseJsonList(raw);
+  return v.length ? v : null;
 }
 
 // --- images ---------------------------------------------------------------
@@ -244,8 +240,144 @@ function estimatedSpend(agentRows) {
 // honesty note and that nothing went, in the confirmation's order.
 function dryRunSpend(agentId, count, planning, src, extra) {
   const e = extra || {};
+  const empLine = empiricalCostLine(e.empirical, count);
   const line = `${spendLine(agentId, count, planning, e)}${spendNote(planning, false)}. Nothing submitted (--dry-run).`;
-  return [...sources.describe(src), ...describeSeed(e.seed), line].join('\n');
+  return [...sources.describe(src), ...describeSeed(e.seed), ...(empLine ? [empLine] : []), line].join('\n');
+}
+
+function empiricalCostForTarget(target) {
+  return gemini.lookupEmpiricalCost(store.completedCostRows(), target);
+}
+
+function empiricalCostLine(bucket, count) {
+  if (!bucket) return null;
+  const mult = count && count > 1 ? ` per task (${count} prompts)` : '';
+  if (bucket.usd) {
+    const u = bucket.usd;
+    return (
+      `Empirical cost (${u.count} completed run(s) on ${bucket.label}${mult}): ` +
+      `p50 $${u.p50.toFixed(6)}, p75 $${u.p75.toFixed(6)}, p90 $${u.p90.toFixed(6)}, p95 $${u.p95.toFixed(6)}`
+    );
+  }
+  if (bucket.tokens) {
+    const t = bucket.tokens;
+    return (
+      `Empirical usage (${t.count} completed run(s) on ${bucket.label}${mult}): ` +
+      `p50 ${t.p50} tok, p75 ${t.p75} tok, p90 ${t.p90} tok, p95 ${t.p95} tok`
+    );
+  }
+  return null;
+}
+
+function buildContentKeyForRun(spec) {
+  return gemini.computeContentKey({
+    prompt: spec.prompt,
+    model: spec.agent ? null : spec.model,
+    agent: spec.agent || null,
+    agentModel: spec.agentModel || null,
+    systemInstruction: spec.systemInstruction || null,
+    collaborativePlanning: spec.collaborativePlanning,
+    thinkingLevel: spec.thinkingLevel || null,
+    maxOutputTokens: spec.maxOutputTokens,
+    visualization: spec.src && spec.src.visualization ? spec.src.visualization : null,
+    environment: spec.envArg || null,
+    tools: spec.src && spec.src.tools ? sources.withEnv(spec.src.tools) : null,
+    files: spec.src && spec.src.files ? spec.src.files : null,
+    seed: spec.seed || null,
+  });
+}
+
+async function waitForLeasedTask(contentKey, initialLease) {
+  const maxWaitMs = Number(process.env.GEMCATCH_LEASE_WAIT_MS) || 15000;
+  const deadline = Date.now() + maxWaitMs;
+  let lease = initialLease;
+  for (;;) {
+    const cached = store.findCachedTask(contentKey);
+    if (cached) return { kind: 'cached', task: cached };
+    if (lease && lease.task_id) {
+      const task = store.getTask(lease.task_id);
+      if (task) return { kind: 'task', task };
+    }
+    const inFlight = store.findInFlightTask(contentKey);
+    if (inFlight) return { kind: 'task', task: inFlight };
+    if (Date.now() >= deadline) return { kind: 'timeout', lease };
+    await new Promise((r) => setTimeout(r, 100));
+    lease = store.getSpendLease(contentKey);
+    if (!lease) {
+      const finished = store.findCachedTask(contentKey);
+      if (finished) return { kind: 'cached', task: finished };
+      return { kind: 'released' };
+    }
+  }
+}
+
+function emitCachedResearch(task, contentKey, opts) {
+  if (opts.watch) {
+    if (!opts.json) {
+      console.error(edim(`Cache hit: serving completed task ${task.id} (0 spend; pass --no-cache to re-run).`));
+    }
+    const r = cachedResult(task);
+    emit(opts.json, { ...resultPayload(task, r.status, r.text, r.citations, r.imagePaths), cached: true, content_key: contentKey }, () => {
+      console.log(withSources(r.text, r.citations, r.imagePaths));
+      if (task.kind === 'plan') console.error(planFooter(task));
+    });
+    return;
+  }
+  emit(
+    opts.json,
+    {
+      id: task.id,
+      interaction_id: task.interaction_id,
+      status: task.status,
+      kind: task.kind || 'task',
+      cached: true,
+      content_key: contentKey,
+      ...(task.environment_id ? { environment_id: task.environment_id } : {}),
+    },
+    () => console.log(`Cache hit: task ${task.id} already completed (0 spend). Run: gemcatch get ${task.id} (or pass --no-cache to re-run).`)
+  );
+}
+
+async function handleActiveLease(contentKey, lease, opts) {
+  if (opts.watch) {
+    const waited = await waitForLeasedTask(contentKey, lease);
+    if (waited.kind === 'cached') {
+      emitCachedResearch(waited.task, contentKey, opts);
+      return true;
+    }
+    if (waited.kind === 'task') {
+      if (isSuccess(waited.task.status) && waited.task.result != null) {
+        emitCachedResearch(waited.task, contentKey, opts);
+        return true;
+      }
+      if (!opts.json) {
+        console.error(edim(`In-flight lease held by task ${waited.task.id}; attaching watch (no double-spend).`));
+      }
+      await watchTask(waited.task, DEFAULT_POLL_MS, opts.json, { stream: opts.stream });
+      return true;
+    }
+    if (waited.kind === 'released') return false;
+  }
+  const active = lease || store.getSpendLease(contentKey);
+  const taskId = (active && active.task_id) || null;
+  const expiresIso = active && active.expires_at ? new Date(active.expires_at).toISOString() : 'unknown';
+  emit(
+    opts.json,
+    {
+      id: taskId,
+      status: 'in_flight',
+      lease_held: true,
+      content_key: contentKey,
+      owner: active ? active.owner : null,
+      expires_at: active ? active.expires_at : null,
+    },
+    () =>
+      console.log(
+        `In-flight spend lease active for this request (task ${taskId || 'pending'}, expires ${expiresIso}). ` +
+          `Not double-spending; run: ${taskId ? `gemcatch watch ${taskId}` : 'gemcatch list'} (or pass --force to bypass).`
+      )
+  );
+  return true;
 }
 
 function askYesNo(question) {
@@ -266,6 +398,8 @@ async function confirmSpend(agentId, count, opts, planning, src, extra) {
   const e = extra || {};
   for (const line of sources.describe(src)) console.error(line);
   for (const line of describeSeed(e.seed)) console.error(line);
+  const empLine = empiricalCostLine(e.empirical, count);
+  if (empLine) console.error(empLine);
   console.error(`${spendLine(agentId, count, planning, e)}${spendNote(planning, true)}.`);
   if (opts.yes) return;
   // GEMCATCH_ASSUME_TTY lets the offline suite drive the interactive branch
@@ -1056,13 +1190,22 @@ function persistOutcome(task, r, parentTask) {
       if (failText) extra.error = redactFor(task, failText);
     }
   }
-  if (r.usage) extra.usage = JSON.stringify(r.usage);
+  if (r.usage) {
+    extra.usage = JSON.stringify(r.usage);
+    const costUsd = gemini.resolveTaskCostUsd({ ...task, usage: r.usage });
+    if (costUsd !== null) extra.estimated_cost_usd = costUsd;
+  }
   if (r.environmentId) {
     extra.environment_id = r.environmentId;
     task.environment_id = r.environmentId;
   }
   if (r.lastEventId) extra.last_event_id = r.lastEventId;
   store.setStatus(task.id, r.status, extra);
+  if (isDone(r.status)) {
+    store.releaseSpendLeaseByTask(task.id);
+  } else {
+    store.heartbeatSpendLeaseByTask(task.id);
+  }
   return r;
 }
 
@@ -1091,6 +1234,7 @@ async function refresh(task) {
     // re-thrown for the caller to retry on its next pass.
     if (err && err.httpStatus === 404) {
       store.setStatus(task.id, 'incomplete', { error: EXPIRED_ERROR, continuation_token: null });
+      store.releaseSpendLeaseByTask(task.id);
       return { status: 'incomplete', text: null, usage: null, raw: null };
     }
     throw err;
@@ -1110,25 +1254,16 @@ async function refresh(task) {
 function markSubmitFailure(id, err) {
   if (!id) return;
   const t = store.getTask(id);
-  if (!t || !t.interaction_id) store.setStatus(id, 'failed', { error: err.message });
+  if (!t || !t.interaction_id) {
+    store.setStatus(id, 'failed', { error: err.message });
+    store.releaseSpendLeaseByTask(id);
+  }
 }
 
-// Bounds how many polls are open at once. The *rate* limit is enforced in
-// gemini.js (GEMCATCH_RPM), which is the part that keeps a wide fan-out inside the
-// free tier's requests-per-minute allowance.
-async function mapLimit(items, limit, fn) {
-  const out = [];
-  let i = 0;
-  await Promise.all(
-    Array.from({ length: Math.min(limit, items.length) }, async () => {
-      while (i < items.length) {
-        const idx = i++;
-        out[idx] = await fn(items[idx]);
-      }
-    })
-  );
-  return out;
-}
+// Bounds how many polls or submits are open at once. The *rate* limit is
+// enforced in gemini.js (GEMCATCH_RPM), which keeps fan-out inside the free
+// tier's requests-per-minute allowance.
+const mapLimit = verifyMod.mapLimit;
 
 const program = new Command();
 program
@@ -1150,6 +1285,8 @@ const research = program
   .option('-s, --system <text>', 'system instruction')
   .option('-t, --tag <tag>', 'label for filtering with `gemcatch list --tag`')
   .option('-w, --watch', 'wait for the result instead of exiting')
+  .option('--no-cache', 'bypass completed SQLite memoization cache (still respects active in-flight spend leases)')
+  .option('--force', 'bypass both memoized cache and active in-flight spend leases; always submit a fresh request')
   .option('--yes', 'confirm the agent cost without asking (required when stdin is not a TTY)')
   .option('--dry-run', 'show what would be submitted (and what it would cost); submit nothing')
   .option('--json', 'machine-readable output');
@@ -1160,6 +1297,7 @@ addSourceOptions(research)
   .description('submit a background task and exit immediately')
   .action(async (promptArg, opts, cmd) => {
     let id;
+    let heldLease = null;
     try {
       const agent = resolveAgentOpts(opts, cmd);
       const envArg = resolvedEnvArg(opts, agent);
@@ -1171,7 +1309,26 @@ addSourceOptions(research)
       // undefined, not false: an ordinary run must keep sending no agent_config
       // at all, exactly as it did before collaborative planning existed.
       const planning = opts.plan ? true : undefined;
+      const contentKey = buildContentKeyForRun({
+        prompt,
+        model: opts.model,
+        agent,
+        agentModel: opts.agentModel,
+        systemInstruction: opts.system,
+        collaborativePlanning: planning,
+        thinkingLevel: cfg.thinkingLevel,
+        maxOutputTokens: cfg.maxOutputTokens,
+        src,
+        seed,
+        envArg,
+      });
+      const empirical = empiricalCostForTarget({ model: agent ? null : opts.model, agent, agentModel: opts.agentModel });
+      const bypassCache = opts.cache === false || Boolean(opts.force);
+      const bypassLease = Boolean(opts.force);
+
       if (opts.dryRun) {
+        const cached = bypassCache ? null : store.findCachedTask(contentKey);
+        const activeLease = bypassLease ? null : store.getSpendLease(contentKey);
         emit(
           opts.json,
           {
@@ -1184,21 +1341,83 @@ addSourceOptions(research)
             ...modelConfigJson(cfg.thinkingLevel, cfg.maxOutputTokens),
             plan: !!opts.plan,
             prompt,
+            content_key: contentKey,
+            ...(cached ? { cache_hit: { id: cached.id, created_at: cached.created_at } } : {}),
+            ...(activeLease
+              ? { active_lease: { owner: activeLease.owner, task_id: activeLease.task_id, expires_at: activeLease.expires_at } }
+              : {}),
+            ...(empirical ? { empirical_cost_quantiles: empirical } : {}),
             ...sources.preview(src),
           },
           () => {
             if (agent) {
-              console.log(dryRunSpend(agent, 1, opts.plan, src, { agentModel: opts.agentModel, env: envArg, seed }));
+              console.log(
+                dryRunSpend(agent, 1, opts.plan, src, { agentModel: opts.agentModel, env: envArg, seed, empirical })
+              );
             } else {
               for (const line of sources.describe(src)) console.log(line);
+              const empLine = empiricalCostLine(empirical, 1);
+              if (empLine) console.log(empLine);
               const label = modelConfigLabel(cfg.thinkingLevel, cfg.maxOutputTokens);
               console.log(`Would submit to ${opts.model}${label}: ${snippet(prompt)}. Nothing submitted (--dry-run).`);
+            }
+            if (cached) console.log(`Memoization: cache hit on completed task ${cached.id} (0 spend unless --no-cache).`);
+            else if (activeLease) {
+              console.log(`Spend lease: active in-flight lease held (task ${activeLease.task_id || 'pending'}).`);
             }
           }
         );
         return;
       }
-      if (agent) await confirmSpend(agent, 1, opts, opts.plan, src, { agentModel: opts.agentModel, env: envArg, seed });
+
+      if (!bypassCache) {
+        const cached = store.findCachedTask(contentKey);
+        if (cached) {
+          emitCachedResearch(cached, contentKey, opts);
+          return;
+        }
+      }
+      if (!bypassLease) {
+        const preLease = store.getSpendLease(contentKey);
+        if (preLease && (await handleActiveLease(contentKey, preLease, opts))) {
+          return;
+        }
+      }
+
+      if (agent) {
+        await confirmSpend(agent, 1, opts, opts.plan, src, {
+          agentModel: opts.agentModel,
+          env: envArg,
+          seed,
+          empirical,
+        });
+      }
+
+      if (!bypassLease) {
+        const owner = store.newLeaseOwner();
+        const acquired = store.acquireSpendLease(contentKey, { owner });
+        if (!acquired.acquired) {
+          if (await handleActiveLease(contentKey, acquired.lease, opts)) return;
+          const retryLease = store.acquireSpendLease(contentKey, { owner });
+          if (!retryLease.acquired) {
+            await handleActiveLease(contentKey, retryLease.lease, opts);
+            return;
+          }
+          heldLease = retryLease.lease;
+        } else {
+          heldLease = acquired.lease;
+        }
+        if (!bypassCache) {
+          const cachedAfter = store.findCachedTask(contentKey);
+          if (cachedAfter) {
+            store.releaseSpendLease(heldLease.content_key, heldLease.owner);
+            heldLease = null;
+            emitCachedResearch(cachedAfter, contentKey, opts);
+            return;
+          }
+        }
+      }
+
       const effectiveEnv = await prepareSeedEnvironment(seed, envArg);
       const attached = await attachFiles(src.files, opts.plan);
       id = store.createTask({
@@ -1213,8 +1432,10 @@ addSourceOptions(research)
         collaborativePlanning: planning,
         thinkingLevel: cfg.thinkingLevel,
         maxOutputTokens: cfg.maxOutputTokens,
+        contentKey,
         ...sourceColumns(src, attached.record),
       });
+      if (heldLease) store.attachLeaseTask(heldLease.content_key, heldLease.owner, id);
       const submitOpts = {
         model: opts.model,
         agent,
@@ -1248,6 +1469,9 @@ addSourceOptions(research)
         () => console.log(`${opts.plan ? 'Plan task' : 'Task'} ${id} submitted. Run: gemcatch get ${id} when ready.`)
       );
     } catch (err) {
+      if (heldLease && (!id || !store.getTask(id)?.interaction_id)) {
+        store.releaseSpendLease(heldLease.content_key, heldLease.owner);
+      }
       markSubmitFailure(id, err);
       die(err);
     }
@@ -1335,7 +1559,7 @@ async function watchBatch(tag, intervalMs, json) {
 
 const batch = program
   .command('batch')
-  .argument('<file>', 'prompts file — one per line, or "-" to read stdin')
+  .argument('<file>', 'prompts file - one per line, or "-" to read stdin')
   .option('-m, --model <id>', 'model to use', gemini.DEFAULT_MODEL)
   .option('-a, --agent <id>', 'submit every prompt to a research agent instead of a model')
   .option('--plan', 'ask the agent for a research plan per prompt, to refine and approve (needs --agent deep-research)')
@@ -1343,6 +1567,8 @@ const batch = program
   .option('-t, --tag <tag>', 'tag the whole batch (default: batch-<hex>)')
   .option('--separator <str>', 'split the file on this delimiter line for multi-line prompts')
   .option('-w, --watch', 'submit all, then poll until the whole batch finishes')
+  .option('--no-cache', 'bypass completed SQLite memoization cache (still respects active in-flight spend leases)')
+  .option('--force', 'bypass both memoized cache and active in-flight spend leases; always submit fresh requests')
   .option('--yes', 'confirm the agent cost without asking (required when stdin is not a TTY)')
   .option('--dry-run', 'parse and list what would be submitted; submit nothing')
   .option('--json', 'machine-readable output');
@@ -1372,6 +1598,26 @@ addSourceOptions(batch)
 
       // undefined, not false: an ordinary run must keep sending no agent_config.
       const planning = opts.plan ? true : undefined;
+      const empirical = empiricalCostForTarget({ model: agent ? null : opts.model, agent, agentModel: opts.agentModel });
+      const bypassCache = opts.cache === false || Boolean(opts.force);
+      const bypassLease = Boolean(opts.force);
+
+      const promptSpecs = prompts.map((prompt) => ({
+        prompt,
+        contentKey: buildContentKeyForRun({
+          prompt,
+          model: opts.model,
+          agent,
+          agentModel: opts.agentModel,
+          systemInstruction: opts.system,
+          collaborativePlanning: planning,
+          thinkingLevel: cfg.thinkingLevel,
+          maxOutputTokens: cfg.maxOutputTokens,
+          src,
+          seed,
+          envArg,
+        }),
+      }));
 
       if (opts.dryRun) {
         const payload = {
@@ -1385,14 +1631,24 @@ addSourceOptions(batch)
           ...modelConfigJson(cfg.thinkingLevel, cfg.maxOutputTokens),
           plan: !!opts.plan,
           prompts,
+          ...(empirical ? { empirical_cost_quantiles: empirical } : {}),
           ...sources.preview(src),
         };
         emit(opts.json, payload, () => {
           if (agent) {
             // The whole point of the guard: N × the per-task band, up front.
-            console.log(dryRunSpend(agent, prompts.length, opts.plan, src, { agentModel: opts.agentModel, env: envArg, seed }));
+            console.log(
+              dryRunSpend(agent, prompts.length, opts.plan, src, {
+                agentModel: opts.agentModel,
+                env: envArg,
+                seed,
+                empirical,
+              })
+            );
           } else {
             for (const line of sources.describe(src)) console.log(line);
+            const empLine = empiricalCostLine(empirical, prompts.length);
+            if (empLine) console.log(empLine);
             const label = modelConfigLabel(cfg.thinkingLevel, cfg.maxOutputTokens);
             console.log(`Batch ${tag}${label}: ${prompts.length} prompt(s) would be submitted:`);
             for (const p of prompts) console.log(`  ${snippet(p)}`);
@@ -1401,12 +1657,66 @@ addSourceOptions(batch)
         return;
       }
 
-      // An agent batch multiplies a per-task dollar band by the whole file, so
-      // it is confirmed as one total before a single row is written.
-      if (agent) await confirmSpend(agent, prompts.length, opts, opts.plan, src, { agentModel: opts.agentModel, env: envArg, seed });
+      const cachedHits = [];
+      const inFlightHits = [];
+      const toSubmit = [];
+      const seenBatchKeys = new Set();
+      for (const spec of promptSpecs) {
+        if (!bypassCache) {
+          const hit = store.findCachedTask(spec.contentKey);
+          if (hit) {
+            cachedHits.push({
+              id: hit.id,
+              interaction_id: hit.interaction_id,
+              status: hit.status,
+              prompt: spec.prompt,
+              cached: true,
+              content_key: spec.contentKey,
+            });
+            continue;
+          }
+        }
+        if (!bypassLease) {
+          const activeLease = store.getSpendLease(spec.contentKey);
+          if (activeLease) {
+            inFlightHits.push({
+              id: activeLease.task_id || null,
+              status: 'in_flight',
+              prompt: spec.prompt,
+              lease_held: true,
+              content_key: spec.contentKey,
+              expires_at: activeLease.expires_at,
+            });
+            continue;
+          }
+          if (seenBatchKeys.has(spec.contentKey)) {
+            inFlightHits.push({
+              id: null,
+              status: 'in_flight',
+              prompt: spec.prompt,
+              lease_held: true,
+              content_key: spec.contentKey,
+            });
+            continue;
+          }
+          seenBatchKeys.add(spec.contentKey);
+        }
+        toSubmit.push(spec);
+      }
+
+      // An agent batch multiplies a per-task dollar band by the net prompts to
+      // submit, so it is confirmed as one total before a single row is written.
+      if (agent && toSubmit.length) {
+        await confirmSpend(agent, toSubmit.length, opts, opts.plan, src, {
+          agentModel: opts.agentModel,
+          env: envArg,
+          seed,
+          empirical,
+        });
+      }
       let seedArchive = null;
       let sharedBatchEnv = envArg;
-      if (seed) {
+      if (seed && toSubmit.length) {
         if (seed.kind === 'repository') {
           sharedBatchEnv = repositoryEnvironment(seed);
         } else {
@@ -1415,12 +1725,28 @@ addSourceOptions(batch)
         }
       }
       // Uploaded once (see uploadAll) and attached to every prompt in the file.
-      const attached = await attachFiles(src.files, opts.plan);
+      const attached = toSubmit.length ? await attachFiles(src.files, opts.plan) : { items: [], record: [] };
 
       // One failed submit must not sink the batch: mark that task failed and
       // keep going. mapLimit preserves input order, so the report is stable.
       const needsPerPromptEnv = seed && seed.kind === 'local' && !dbEnvId(envArg);
-      const results = await mapLimit(prompts, 4, async (prompt) => {
+      const results = await mapLimit(toSubmit, 4, async ({ prompt, contentKey }) => {
+        let heldLease = null;
+        if (!bypassLease) {
+          const owner = store.newLeaseOwner();
+          const acquired = store.acquireSpendLease(contentKey, { owner });
+          if (!acquired.acquired) {
+            return {
+              id: acquired.lease ? acquired.lease.task_id : null,
+              status: 'in_flight',
+              prompt,
+              lease_held: true,
+              content_key: contentKey,
+              expires_at: acquired.lease ? acquired.lease.expires_at : null,
+            };
+          }
+          heldLease = acquired.lease;
+        }
         let promptEnv = sharedBatchEnv;
         const id = store.createTask({
           prompt,
@@ -1434,8 +1760,10 @@ addSourceOptions(batch)
           collaborativePlanning: planning,
           thinkingLevel: cfg.thinkingLevel,
           maxOutputTokens: cfg.maxOutputTokens,
+          contentKey,
           ...sourceColumns(src, attached.record),
         });
+        if (heldLease) store.attachLeaseTask(heldLease.content_key, heldLease.owner, id);
         try {
           if (needsPerPromptEnv) {
             promptEnv = await uploadSeedArchive(seed, 'remote', seedArchive);
@@ -1461,30 +1789,61 @@ addSourceOptions(batch)
             ...(r.environmentId ? { environment_id: r.environmentId } : {}),
           };
         } catch (err) {
+          if (heldLease) store.releaseSpendLease(heldLease.content_key, heldLease.owner);
           store.setStatus(id, 'failed', { error: err.message });
           return { id, interaction_id: null, status: 'failed', prompt, error: err.message };
         }
       });
-      const submitted = results.filter((r) => !r.error);
+      const submitted = results.filter((r) => !r.error && !r.lease_held);
       const failed = results.filter((r) => r.error);
+      const allInFlight = inFlightHits.concat(results.filter((r) => r.lease_held));
 
       if (opts.watch) {
+        if (!submitted.length && cachedHits.length && !allInFlight.length) {
+          emit(
+            opts.json,
+            { tag, completed: cachedHits.length, cached: cachedHits.length, failed: failed.length, total: cachedHits.length + failed.length },
+            () => console.log(dim(`Batch ${tag}: ${cachedHits.length} cached (0 spend), ${failed.length} failed.`))
+          );
+          return;
+        }
         // The submit lines are progress, not the answer, so they go to stderr.
         if (!opts.json) {
-          console.error(`Batch ${tag}: submitted ${submitted.length} task(s)` + (failed.length ? `, ${failed.length} failed` : '') + '. Watching...');
+          console.error(
+            `Batch ${tag}: submitted ${submitted.length} task(s)` +
+              (cachedHits.length ? `, ${cachedHits.length} cached` : '') +
+              (allInFlight.length ? `, ${allInFlight.length} in-flight` : '') +
+              (failed.length ? `, ${failed.length} failed` : '') +
+              '. Watching...'
+          );
         }
         await watchBatch(tag, DEFAULT_POLL_MS, opts.json);
         return;
       }
 
-      emit(opts.json, { tag, submitted, failed }, () => {
-        console.log(`Batch ${tag}: submitted ${submitted.length} task(s)` + (failed.length ? `, ${failed.length} failed` : '') + '.');
-        const statusWidth = Math.max(16, ...results.map((r) => (r.status || PENDING).length));
-        for (const r of results) {
+      const jsonPayload = {
+        tag,
+        submitted,
+        failed,
+        ...(cachedHits.length ? { cached: cachedHits } : {}),
+        ...(allInFlight.length ? { in_flight: allInFlight } : {}),
+      };
+      emit(opts.json, jsonPayload, () => {
+        console.log(
+          `Batch ${tag}: submitted ${submitted.length} task(s)` +
+            (cachedHits.length ? `, ${cachedHits.length} cached (0 spend)` : '') +
+            (allInFlight.length ? `, ${allInFlight.length} in-flight (lease held)` : '') +
+            (failed.length ? `, ${failed.length} failed` : '') +
+            '.'
+        );
+        const allDisplay = results.concat(cachedHits, inFlightHits);
+        const statusWidth = Math.max(16, ...allDisplay.map((r) => (r.status || PENDING).length));
+        for (const r of allDisplay) {
           const status = r.status || PENDING;
           // Pad before colouring: ANSI codes would break the column width.
           const pad = ' '.repeat(Math.max(0, statusWidth - status.length));
-          console.log(`${r.id}  ${colorStatus(status)}${pad} ${snippet(r.prompt)}`);
+          const note = r.cached ? ' [cached]' : r.lease_held ? ' [lease]' : '';
+          console.log(`${r.id || '--------'}  ${colorStatus(status)}${pad} ${snippet(r.prompt)}${note}`);
         }
         if (opts.plan) {
           console.log(dim('\nCollect the plans, then approve the ones worth running:'));
@@ -2642,6 +3001,7 @@ program
     try {
       const r = await gemini.cancel(task.interaction_id, { isAgent: !!task.agent });
       store.setStatus(task.id, r.status);
+      if (isDone(r.status)) store.releaseSpendLeaseByTask(task.id);
       console.log(`Task ${task.id}: ${colorStatus(r.status)}`);
     } catch (err) {
       die(err);
@@ -2910,6 +3270,193 @@ program
     }
   });
 
+// --- verify ---------------------------------------------------------------
+
+function paintVerdict(v) {
+  if (v === verifyMod.VERDICT_PASS) return paint('32', v.toUpperCase());
+  if (v === verifyMod.VERDICT_FAIL) return paint('31', v.toUpperCase());
+  return paint('33', v.toUpperCase());
+}
+
+function taskToVerifyInput(task) {
+  const label = task.agent
+    ? task.agent_model
+      ? `${task.agent}:${task.agent_model} (${task.id})`
+      : `${task.agent} (${task.id})`
+    : `${task.model || gemini.DEFAULT_MODEL} (${task.id})`;
+  return {
+    id: task.id,
+    label,
+    model: task.model || null,
+    agent: task.agent || null,
+    prompt: task.prompt || '',
+    text: task.result || '',
+    citations: parseList(task.citations) || [],
+  };
+}
+
+async function runCrossModelCheck({ model, prompt }) {
+  const submitted = await gemini.submit(prompt, { model });
+  let cur = submitted;
+  for (let tries = 0; !isDone(cur.status) && tries < 120; tries += 1) {
+    await new Promise((r) => setTimeout(r, Math.min(DEFAULT_POLL_MS, 500)));
+    cur = await gemini.poll(submitted.interactionId, { isAgent: false });
+  }
+  if (!isSuccess(cur.status)) {
+    throw new Error(`verification model '${model}' ended with status '${cur.status}'`);
+  }
+  return { text: cur.text || '' };
+}
+
+function parseModelsCsv(raw) {
+  if (!raw) return [];
+  return [...new Set(String(raw).split(',').map((s) => s.trim()).filter(Boolean))];
+}
+
+function renderVerifyReport(report) {
+  const s = report.summary;
+  console.log(`Verification verdict: ${paintVerdict(report.verdict)}${report.task_id ? ` (task ${report.task_id})` : ''}`);
+  console.log(
+    `Claims: ${s.claims_total} total (${s.claims_pass} pass, ${s.claims_fail} fail, ${s.claims_inconclusive} inconclusive)`
+  );
+  console.log(
+    `Citations: ${s.citations_total} total (${s.citations_pass} pass, ${s.citations_fail} fail, ${s.citations_inconclusive} inconclusive)`
+  );
+  if (s.models_compared.length) {
+    console.log(`Cross-model sources: ${s.models_compared.join(', ')}`);
+  }
+  console.log('DAG stages:');
+  for (const node of report.dag.nodes) {
+    console.log(`  ${node.id.padEnd(28)} ${node.status} (${node.duration_ms}ms)`);
+  }
+  if (report.citations.length) {
+    console.log('Citation probes:');
+    for (const c of report.citations) {
+      const statusPart = c.http_status != null ? `HTTP ${c.http_status}` : 'no response';
+      console.log(`  [${c.verdict}] ${c.url} (${statusPart}, ${c.reason}${c.error ? `: ${c.error}` : ''})`);
+    }
+  }
+  if (report.diff.conflicts.length) {
+    console.log('Cross-model conflicts:');
+    for (const conf of report.diff.conflicts) {
+      const details = conf.sources.map((x) => `${x.source}: ${x.rationale || x.verdict}`).join('; ');
+      console.log(`  [${conf.claim_id}] ${snippet(conf.text, 72)} -> ${details}`);
+    }
+  }
+  if (report.claims.length) {
+    console.log('Claims:');
+    for (const cl of report.claims) {
+      console.log(`  [${cl.verdict}] ${cl.id}: ${snippet(cl.text, 80)}`);
+    }
+  }
+}
+
+program
+  .command('verify')
+  .argument('<id>', 'completed task id to verify')
+  .option('--against <id>', 'compare claims and citations against another completed task id (repeatable)', (v, l) =>
+    (l || []).concat(v)
+  )
+  .option('--models <csv>', 'comma-separated Gemini models to cross-check extracted claims')
+  .option('--no-fetch', 'skip probing citation URLs (marks URL probes inconclusive)')
+  .option('--timeout <ms>', 'per-URL probe timeout in milliseconds', (v) => parseInt(v, 10), verifyMod.DEFAULT_PROBE_TIMEOUT_MS)
+  .option('--max-claims <n>', 'maximum claims to extract and verify', (v) => parseInt(v, 10), verifyMod.DEFAULT_MAX_CLAIMS)
+  .option('--strict', 'exit with code 2 when the overall verdict is inconclusive')
+  .option('--dry-run', 'preview the verification DAG plan without fetching URLs or calling models')
+  .option('--json', 'machine-readable verification DAG output')
+  .description('verify claims and citations via a cross-model and URL-probe DAG')
+  .action(async (idArg, opts) => {
+    try {
+      if (!Number.isInteger(opts.timeout) || opts.timeout <= 0) {
+        throw new Error(`--timeout must be a positive integer in ms (got ${opts.timeout})`);
+      }
+      if (!Number.isInteger(opts.maxClaims) || opts.maxClaims <= 0) {
+        throw new Error(`--max-claims must be a positive integer (got ${opts.maxClaims})`);
+      }
+      const primaryTask = needTask(idArg);
+      const primaryCitations = parseList(primaryTask.citations) || [];
+      if (primaryTask.result == null && !primaryCitations.length) {
+        throw new Error(
+          `Task ${primaryTask.id} has no stored result or citations yet (status: ${primaryTask.status}). ` +
+            `Collect it first: gemcatch watch ${primaryTask.id}`
+        );
+      }
+      const comparisons = (opts.against || []).map((cid) => {
+        const ct = needTask(cid);
+        const cits = parseList(ct.citations) || [];
+        if (ct.result == null && !cits.length) {
+          throw new Error(`Comparison task ${ct.id} has no stored result or citations yet (status: ${ct.status}).`);
+        }
+        return taskToVerifyInput(ct);
+      });
+      const models = parseModelsCsv(opts.models);
+      const primaryInput = taskToVerifyInput(primaryTask);
+
+      if (opts.dryRun) {
+        const extracted = verifyMod.extractClaimsAndCitations(primaryInput, comparisons, { maxClaims: opts.maxClaims });
+        const costRows = store.completedCostRows();
+        const modelCosts = Object.fromEntries(
+          models
+            .map((m) => [m, gemini.lookupEmpiricalCost(costRows, { model: m })])
+            .filter(([, q]) => q !== null)
+        );
+        emit(
+          opts.json,
+          {
+            dry_run: true,
+            task_id: primaryTask.id,
+            claims_count: extracted.claims.length,
+            citations: extracted.citations.map((c) => c.display_url),
+            against: comparisons.map((c) => c.id),
+            models,
+            skip_fetch: opts.fetch === false,
+            ...(Object.keys(modelCosts).length ? { empirical_cost_quantiles: modelCosts } : {}),
+            dag: {
+              nodes: ['extract_claims_and_citations', 'probe_citations', 'cross_model_compare', 'aggregate_diff_verdict'],
+              edges: [
+                { from: 'extract_claims_and_citations', to: 'probe_citations' },
+                { from: 'extract_claims_and_citations', to: 'cross_model_compare' },
+                { from: 'extract_claims_and_citations', to: 'aggregate_diff_verdict' },
+                { from: 'probe_citations', to: 'aggregate_diff_verdict' },
+                { from: 'cross_model_compare', to: 'aggregate_diff_verdict' },
+              ],
+            },
+          },
+          () => {
+            console.log(
+              `Would verify task ${primaryTask.id}: ${extracted.claims.length} claim(s), ` +
+                `${extracted.citations.length} citation URL(s)` +
+                (comparisons.length ? `, against ${comparisons.map((c) => c.id).join(', ')}` : '') +
+                (models.length ? `, models: ${models.join(', ')}` : '') +
+                (opts.fetch === false ? ' (--no-fetch)' : '') +
+                '. Nothing fetched or submitted (--dry-run).'
+            );
+            for (const m of models) {
+              const line = empiricalCostLine(modelCosts[m], 1);
+              if (line) console.log(line);
+            }
+          }
+        );
+        return;
+      }
+
+      const report = await verifyMod.runVerificationDag(primaryInput, {
+        comparisons,
+        models,
+        skipFetch: opts.fetch === false,
+        timeoutMs: opts.timeout,
+        maxClaims: opts.maxClaims,
+        modelRunner: runCrossModelCheck,
+      });
+
+      emit(opts.json, report, () => renderVerifyReport(report));
+      if (report.verdict === verifyMod.VERDICT_FAIL) process.exitCode = 1;
+      else if (opts.strict && report.verdict === verifyMod.VERDICT_INCONCLUSIVE) process.exitCode = 2;
+    } catch (err) {
+      die(err);
+    }
+  });
+
 // --- stats ----------------------------------------------------------------
 
 function summarizeTokenSpend(usageRows) {
@@ -3001,9 +3548,22 @@ program
     const tokenSummary = summarizeTokenSpend(store.usageRows());
     const token_usage = tokenSummary ? tokenSummary.token_usage : null;
     const token_spend = tokenSummary ? tokenSummary.token_spend : null;
+    const cost_quantiles = gemini.computeCostQuantiles(store.completedCostRows());
+    const active_leases = store.listSpendLeases().length;
     emit(
       opts.json,
-      { db: store.DB_PATH, total, by_status: rows, by_agent: agents, by_kind: kinds, estimated_spend: spend, token_usage, token_spend },
+      {
+        db: store.DB_PATH,
+        total,
+        by_status: rows,
+        by_agent: agents,
+        by_kind: kinds,
+        estimated_spend: spend,
+        token_usage,
+        token_spend,
+        cost_quantiles,
+        active_leases,
+      },
       () => {
         console.log(`Store: ${store.DB_PATH}`);
         console.log(`Tasks: ${total}`);
@@ -3053,6 +3613,25 @@ program
             const tier = m.free_tier === true ? ' (free tier available)' : '';
             console.log(`  ${m.model.padEnd(24)} ${String(m.tasks).padStart(3)} task(s)  ${m.total_tokens} tok  ${usdText}${tier}`);
           }
+        }
+        if (cost_quantiles && cost_quantiles.by_target.length) {
+          console.log('Cost quantiles (completed runs):');
+          for (const b of cost_quantiles.by_target) {
+            if (b.usd) {
+              console.log(
+                `  ${b.label.padEnd(32)} ${String(b.usd.count).padStart(3)} run(s)  ` +
+                  `p50 $${b.usd.p50.toFixed(6)}  p75 $${b.usd.p75.toFixed(6)}  p90 $${b.usd.p90.toFixed(6)}  p95 $${b.usd.p95.toFixed(6)}`
+              );
+            } else if (b.tokens) {
+              console.log(
+                `  ${b.label.padEnd(32)} ${String(b.tokens.count).padStart(3)} run(s)  ` +
+                  `p50 ${b.tokens.p50} tok  p75 ${b.tokens.p75} tok  p90 ${b.tokens.p90} tok  p95 ${b.tokens.p95} tok`
+              );
+            }
+          }
+        }
+        if (active_leases > 0) {
+          console.log(`Active spend leases: ${active_leases}`);
         }
       }
     );

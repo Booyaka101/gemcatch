@@ -2,8 +2,10 @@
 
 const fs = require('fs');
 const path = require('path');
+const crypto = require('crypto');
 const { isDone, isSuccess, isResumable } = require('./status');
 const { isAntigravityAgent, redactText } = require('./sources');
+const tar = require('./tar');
 
 // Free of charge on the Gemini free tier; override per-call with --model.
 // gemini-4-hydrogen went GA on 2026-11-12 with 1M context, four thinking levels
@@ -131,6 +133,253 @@ function estimateTokenCost(modelId, rawUsage, asOfDate) {
     cached_usd,
     free_tier: price.freeTier,
   };
+}
+
+// --- content-addressed memoization key ------------------------------------
+
+function sha256Hex(data) {
+  return crypto.createHash('sha256').update(data).digest('hex');
+}
+
+function canonicalValue(val) {
+  if (val === undefined) return undefined;
+  if (val === null || typeof val !== 'object') return val;
+  if (Array.isArray(val)) return val.map((item) => canonicalValue(item));
+  const out = {};
+  for (const k of Object.keys(val).sort()) {
+    const v = canonicalValue(val[k]);
+    if (v !== undefined) out[k] = v;
+  }
+  return out;
+}
+
+function normalizePromptText(text) {
+  if (text == null) return '';
+  return String(text).replace(/\r\n/g, '\n').trim();
+}
+
+function hashToolsForKey(tools) {
+  if (!Array.isArray(tools) || !tools.length) return null;
+  return tools.map((t) => {
+    if (!t || typeof t !== 'object') return t;
+    if (t.type !== 'mcp_server') return canonicalValue(t);
+    const copy = { ...t };
+    if (t.headers && typeof t.headers === 'object') {
+      const hashedHeaders = {};
+      for (const k of Object.keys(t.headers).sort()) {
+        hashedHeaders[k] = sha256Hex(String(t.headers[k]));
+      }
+      copy.headers = hashedHeaders;
+    }
+    return canonicalValue(copy);
+  });
+}
+
+function hashAttachmentsForKey(files) {
+  if (!Array.isArray(files) || !files.length) return null;
+  return files.map((a) => {
+    const entry = {
+      type: a.type || null,
+      mime_type: a.mime_type || null,
+      via: a.via || null,
+      processing: a.processing ? canonicalValue(a.processing) : null,
+    };
+    if (a.sha256) {
+      entry.content_sha256 = String(a.sha256);
+    } else if (a.via === 'url' || (!a.path && a.uri)) {
+      entry.uri = a.source || a.uri || null;
+    } else if (a.path) {
+      entry.content_sha256 = sha256Hex(fs.readFileSync(a.path));
+    } else if (a.data) {
+      entry.content_sha256 = sha256Hex(String(a.data));
+    }
+    return canonicalValue(entry);
+  });
+}
+
+function hashSeedForKey(seed) {
+  if (!seed) return null;
+  if (seed.kind === 'repository') {
+    return canonicalValue({ kind: 'repository', source: seed.source, target: seed.target });
+  }
+  const dirHash = seed.contentHash || tar.hashDirectory(seed.source, { exclude: seed.exclude, gitignore: seed.gitignore });
+  return canonicalValue({
+    kind: 'local',
+    target: seed.target,
+    overwrite: seed.overwrite !== false,
+    content_sha256: dirHash,
+  });
+}
+
+// Deterministic SHA-256 over normalized prompt, target model/agent, system
+// instruction, options, tools, attachment byte hashes, and seed content hashes.
+function computeContentKey(spec) {
+  const s = spec || {};
+  const resolvedAgent = s.agent ? resolveAgent(s.agent) : null;
+  const target = resolvedAgent
+    ? {
+        agent: resolvedAgent,
+        agent_model: s.agentModel ? resolveModelId(s.agentModel) : null,
+      }
+    : {
+        model: resolveModelId(s.model || DEFAULT_MODEL),
+      };
+  const payload = canonicalValue({
+    v: 1,
+    prompt: normalizePromptText(s.prompt),
+    target,
+    system_instruction: s.systemInstruction ? normalizePromptText(s.systemInstruction) : null,
+    collaborative_planning: s.collaborativePlanning === undefined ? null : Boolean(s.collaborativePlanning),
+    thinking_level: s.thinkingLevel || null,
+    max_output_tokens: s.maxOutputTokens == null ? null : s.maxOutputTokens,
+    visualization: s.visualization || null,
+    environment: s.environment && s.environment !== 'remote' ? canonicalValue(s.environment) : s.environment || null,
+    tools: hashToolsForKey(s.tools),
+    attachments: hashAttachmentsForKey(s.files || s.attachments),
+    seed: hashSeedForKey(s.seed),
+  });
+  return sha256Hex(JSON.stringify(payload));
+}
+
+// --- empirical cost quantiles ---------------------------------------------
+
+function quantile(sorted, p) {
+  if (!Array.isArray(sorted) || !sorted.length) return null;
+  if (sorted.length === 1) return sorted[0];
+  const clamped = Math.min(1, Math.max(0, p));
+  const idx = (sorted.length - 1) * clamped;
+  const lo = Math.floor(idx);
+  const hi = Math.ceil(idx);
+  if (lo === hi) return sorted[lo];
+  return sorted[lo] + (sorted[hi] - sorted[lo]) * (idx - lo);
+}
+
+function summarizeDistribution(values, decimals = 6) {
+  const finite = (values || []).filter((v) => typeof v === 'number' && Number.isFinite(v));
+  if (!finite.length) return null;
+  const sorted = finite.slice().sort((a, b) => a - b);
+  const round = (n) => Number(n.toFixed(decimals));
+  const sum = sorted.reduce((acc, v) => acc + v, 0);
+  return {
+    count: sorted.length,
+    min: round(sorted[0]),
+    p50: round(quantile(sorted, 0.5)),
+    p75: round(quantile(sorted, 0.75)),
+    p90: round(quantile(sorted, 0.9)),
+    p95: round(quantile(sorted, 0.95)),
+    max: round(sorted[sorted.length - 1]),
+    mean: round(sum / sorted.length),
+  };
+}
+
+function resolveTaskCostUsd(row, asOfDate) {
+  if (!row || typeof row !== 'object') return null;
+  if (typeof row.estimated_cost_usd === 'number' && Number.isFinite(row.estimated_cost_usd)) {
+    return row.estimated_cost_usd;
+  }
+  if (row.agent && !isAntigravityAgent(row.agent)) return null;
+  if (!row.usage) return null;
+  const effectiveModel = row.agent ? row.agent_model || DEFAULT_MODEL : row.model || DEFAULT_MODEL;
+  const est = estimateTokenCost(effectiveModel, row.usage, asOfDate);
+  return est ? est.usd : null;
+}
+
+function costBucketMeta(target) {
+  const t = target || {};
+  if (t.agent) {
+    const resolvedAgent = resolveAgent(t.agent);
+    if (isAntigravityAgent(resolvedAgent)) {
+      const m = resolveModelId(t.agent_model || t.agentModel || DEFAULT_MODEL);
+      return {
+        key: `${resolvedAgent}:${m}`,
+        label: `${resolvedAgent} (${m})`,
+        agent: resolvedAgent,
+        model: null,
+        agent_model: m,
+      };
+    }
+    return {
+      key: resolvedAgent,
+      label: resolvedAgent,
+      agent: resolvedAgent,
+      model: null,
+      agent_model: null,
+    };
+  }
+  const m = resolveModelId(t.model || DEFAULT_MODEL);
+  return {
+    key: m,
+    label: m,
+    agent: null,
+    model: m,
+    agent_model: null,
+  };
+}
+
+function computeCostQuantiles(rows, opts) {
+  const asOfDate = opts && opts.asOfDate;
+  const buckets = new Map();
+  const allUsd = [];
+  const allTokens = [];
+
+  for (const row of rows || []) {
+    const meta = costBucketMeta(row);
+    let b = buckets.get(meta.key);
+    if (!b) {
+      b = { ...meta, runs: 0, usdValues: [], tokenValues: [] };
+      buckets.set(meta.key, b);
+    }
+    b.runs += 1;
+    const usd = resolveTaskCostUsd(row, asOfDate);
+    if (usd !== null) {
+      b.usdValues.push(usd);
+      allUsd.push(usd);
+    }
+    const usage = normalizeUsage(row.usage);
+    if (usage && usage.total_tokens > 0) {
+      b.tokenValues.push(usage.total_tokens);
+      allTokens.push(usage.total_tokens);
+    }
+  }
+
+  const by_target = [...buckets.values()]
+    .filter((b) => b.usdValues.length || b.tokenValues.length)
+    .sort((a, b) => a.key.localeCompare(b.key))
+    .map((b) => {
+      const band = b.agent ? AGENT_PRICE_BANDS[b.agent] || null : null;
+      return {
+        key: b.key,
+        label: b.label,
+        agent: b.agent,
+        model: b.model,
+        agent_model: b.agent_model,
+        runs: b.runs,
+        usd: summarizeDistribution(b.usdValues, 6),
+        tokens: summarizeDistribution(b.tokenValues, 0),
+        ...(band ? { price_band: [...band] } : {}),
+      };
+    });
+
+  if (!by_target.length) return null;
+  return {
+    overall: {
+      usd: summarizeDistribution(allUsd, 6),
+      tokens: summarizeDistribution(allTokens, 0),
+    },
+    by_target,
+  };
+}
+
+function lookupEmpiricalCost(rows, target, opts) {
+  const summary = computeCostQuantiles(rows, opts);
+  if (!summary) return null;
+  const meta = costBucketMeta(target);
+  const exact = summary.by_target.find((b) => b.key === meta.key);
+  if (exact) return exact;
+  if (meta.agent) {
+    return summary.by_target.find((b) => b.agent === meta.agent) || null;
+  }
+  return null;
 }
 // Unified 1M-token context window ceiling for Long Decode. Values above
 // 65,536 trigger multi-hop generation on the server under background: true.
@@ -1406,6 +1655,12 @@ module.exports = {
   modelTokenPrice,
   normalizeUsage,
   estimateTokenCost,
+  computeContentKey,
+  quantile,
+  summarizeDistribution,
+  resolveTaskCostUsd,
+  computeCostQuantiles,
+  lookupEmpiricalCost,
   MAX_OUTPUT_TOKENS_LIMIT,
   LONG_DECODE_THRESHOLD,
   validateThinkingLevel,

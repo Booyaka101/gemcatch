@@ -13,6 +13,7 @@
     "sources.js",
     "status.js",
     "tar.js",
+    "verify.js",
     "README.md",
     "LICENSE",
     "CHANGELOG.md"
