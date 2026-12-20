@@ -7,6 +7,56 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-20
+
+### Added
+
+- **Content-addressed SQLite task memoization (`db.js`, `gemini.js`, `tar.js`, `index.js`).**
+  - Added `gemini.computeContentKey()` computing a deterministic SHA-256 hash
+    over normalized prompt, resolved model/agent, `agent_model`,
+    `system_instruction`, generation config (`thinking_level`,
+    `max_output_tokens`), `collaborative_planning`, `visualization`,
+    `environment`, canonicalized tools (with MCP header values hashed
+    individually), attachment content hashes (or URLs) and slice options, and
+    local `--seed` directory hashes (`tar.hashDirectory()`).
+  - `research` and `batch` serve identical completed tasks directly from SQLite
+    at zero spend by default (skipping spend confirmation on cached agent runs).
+  - Added `--no-cache` (bypass completed memoization cache while respecting
+    active spend leases) and `--force` (bypass both cache and active spend
+    leases) to `research` and `batch`.
+- **Atomic SQLite `UNIQUE` in-flight spend leases (`db.js`, `status.js`, `index.js`).**
+  - Added the `spend_leases` SQLite table (`content_key TEXT NOT NULL UNIQUE`,
+    `owner`, `task_id`, `acquired_at`, `heartbeat_at`, `expires_at`) with atomic
+    `IMMEDIATE`-transaction acquisition (`acquireSpendLease`), TTL expiry
+    reclamation (`GEMCATCH_LEASE_TTL_MS`, default 30m), poll heartbeats
+    (`heartbeatSpendLeaseByTask`), and automatic release on task completion,
+    cancellation, deletion, or failed submit.
+  - Concurrent duplicate submissions never double-spend: `research -w` waits and
+    attaches to the active in-flight task, while non-watching calls return the
+    active lease status and task ID.
+- **Empirical cost quantiles (`db.js`, `gemini.js`, `index.js`).**
+  - Added additive `content_key` (`TEXT`) and `estimated_cost_usd` (`REAL`)
+    columns on `tasks` (0.12.0 stores upgrade in place without losing rows).
+  - Added `quantile()`, `summarizeDistribution()`, `resolveTaskCostUsd()`,
+    `computeCostQuantiles()`, and `lookupEmpiricalCost()` computing historical
+    `p50`, `p75`, `p90`, `p95`, `min`, `max`, and `mean` across completed runs
+    per model/agent.
+  - Surfaced `cost_quantiles` and `active_leases` in `gemcatch stats` (human and
+    `--json`) and empirical quantiles in pre-flight `--dry-run` and agent spend
+    confirmations.
+- **Cross-model and citation diff verification DAG (`verify.js`, `index.js`, `package.json`).**
+  - Added `gemcatch verify <id>` executing a 4-stage verification DAG
+    (`extract_claims_and_citations` -> parallel `probe_citations` and
+    `cross_model_compare` -> `aggregate_diff_verdict`).
+  - Supports local cross-run diffs (`--against <id>`, repeatable), cross-model
+    checks (`--models <csv>`), `--no-fetch`, `--timeout <ms>`, `--max-claims <n>`,
+    `--strict` (exit code `2` on `inconclusive`), `--dry-run`, and `--json`, plus
+    injectable `fetchImpl` and `modelRunner` hooks for deterministic offline tests.
+  - Unreachable, timed-out, network-error, blocked/rate-limited (`401`, `403`,
+    `407`, `429`, `451`), `5xx`/non-2xx, bot/CAPTCHA-gated, and `--no-fetch`
+    citation URLs are strictly labeled `inconclusive` and are never fabricated as
+    `pass` or `fail`.
+
 ## [0.12.0] - 2026-12-16
 
 ### Added
