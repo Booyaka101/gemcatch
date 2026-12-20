@@ -91,13 +91,14 @@ This week in AI: ...
 | `gemcatch list` | All tasks, newest first: id, age, status, prompt. Plan and follow-up chains are indented under their root. |
 | `gemcatch export` | Concatenates finished results, each under its prompt, to stdout or a file (Markdown or JSON). |
 | `gemcatch digest` | Feeds a tag's completed results through one Gemini call into a single summary. |
+| `gemcatch verify <id>` | Verifies claims and citations through a cross-model and URL-probe DAG (`pass`, `fail`, or `inconclusive`). |
 | `gemcatch watch <id>` | Streams live thoughts over SSE (or polls with `--no-stream`/`-i`) until done, then prints the result. |
 | `gemcatch sync` | Refreshes every in-flight task in one pass. |
 | `gemcatch daemon` | Keeps polling in-flight tasks on a loop, so results are cached before they expire. |
 | `gemcatch cancel <id>` | Asks the API to stop an in-flight task. |
 | `gemcatch rm <ids...>` | Forgets tasks locally. `--remote` deletes them server-side too. |
 | `gemcatch prune` | Drops finished tasks older than `--days` (default 30). |
-| `gemcatch stats` | Where the store lives, task counts, Deep Research spend bands, and estimated model/Antigravity token spend. |
+| `gemcatch stats` | Where the store lives, task counts, Deep Research spend bands, token spend, and empirical cost quantiles. |
 
 Useful flags:
 
@@ -148,7 +149,15 @@ Useful flags:
 | `--format <md\|json>` | `export` | Output format. Default `md`. |
 | `-o, --out <file>` | `export` | Write to a file instead of stdout. |
 | `--include-plans` | `export` | Also emit a chain's plan turns, not just its report. |
-| `--dry-run` | `research`, `batch`, `refine`, `approve`, `followup`, `continue`, `seed`, `prune` | Show what would go, including the projected agent spend or seed payload. Submits, uploads, and deletes nothing. |
+| `--dry-run` | `research`, `batch`, `refine`, `approve`, `followup`, `continue`, `seed`, `verify`, `prune` | Show what would go, including projected spend, empirical cost quantiles, or the verification DAG plan. Submits, fetches, uploads, and deletes nothing. |
+| `--no-cache` | `research`, `batch` | Bypass completed SQLite memoization cache (still respects active in-flight spend leases). |
+| `--force` | `research`, `batch` | Bypass both completed memoization cache and active in-flight spend leases; always submit fresh requests. |
+| `--against <id>` | `verify` | Compare claims and citations against another completed task ID (repeatable, zero extra API spend). |
+| `--models <csv>` | `verify` | Comma-separated Gemini models to cross-check extracted claims. |
+| `--no-fetch` | `verify` | Skip probing citation URLs (labels all citation URL probes `inconclusive`). |
+| `--timeout <ms>` | `verify` | Per-URL probe timeout in milliseconds (default `10000`). |
+| `--max-claims <n>` | `verify` | Maximum claims to extract and verify (default `25`). |
+| `--strict` | `verify` | Exit with code `2` when the overall verification verdict is `inconclusive`. |
 | `--raw` | `get` | Dump the raw interaction JSON. |
 
 IDs are the first 8 characters of a UUID. Any unique prefix works, so `gemcatch get 8f3a` is fine.
@@ -499,7 +508,38 @@ CREATE TABLE tasks (id TEXT PRIMARY KEY, prompt TEXT, interaction_id TEXT,
 --      collaborative_planning, previous_interaction_id, kind, parent_id,
 --      tools_json, attachments_json, visualization, images_json, thinking_level,
 --      max_output_tokens, continuation_token, last_event_id, environment_id,
---      agent_model
+--      agent_model, content_key, estimated_cost_usd
+-- spend_leases: content_key (UNIQUE), owner, task_id, acquired_at, heartbeat_at, expires_at
+```
+
+## Task memoization, spend leases, and empirical cost quantiles
+
+Duplicate research submissions never double-spend by default:
+
+- **Content-addressed memoization**: `research` and `batch` compute a deterministic SHA-256 `content_key` over the normalized prompt, resolved model/agent, system instruction, generation options, canonicalized tools, attachment content hashes, and local `--seed` directory hashes. If an identical completed task exists in SQLite, `gemcatch` serves it at zero spend. Pass `--no-cache` to bypass completed cache hits.
+- **Atomic `UNIQUE` in-flight spend leases**: Before calling the API, `gemcatch` atomically acquires a row in `spend_leases` (`content_key TEXT NOT NULL UNIQUE`) inside an `IMMEDIATE` SQLite transaction. Concurrent duplicate jobs targeting the same content key see the active lease instead of double-spending (`research -w` attaches to the in-flight task, while non-watching calls return the lease status and task ID). Leases carry a TTL (`GEMCATCH_LEASE_TTL_MS`, default 30 minutes), refresh on poll heartbeats, and release automatically on completion, cancellation, or submission failure. Pass `--force` to bypass both cache and active leases.
+- **Empirical cost quantiles**: Completed runs persist `estimated_cost_usd` (or derive it from stored token usage), and `gemcatch stats` plus pre-flight `--dry-run` and agent spend confirmations report historical `p50`, `p75`, `p90`, and `p95` cost quantiles per model/agent.
+
+## Cross-model and citation verification (`gemcatch verify`)
+
+`gemcatch verify <id>` checks a completed task's claims and citations through a four-stage DAG:
+
+1. `extract_claims_and_citations`: extracts verifiable claims, structured citations, Markdown links, and bare URLs.
+2. `probe_citations` (runs in parallel with stage 3): fetches citation URLs with bounded timeouts and checks claim corroboration against reachable text.
+3. `cross_model_compare` (runs in parallel with stage 2): compares claims and citations against local tasks (`--against <id>`) and/or additional Gemini models (`--models m1,m2`).
+4. `aggregate_diff_verdict`: joins probe and cross-model signals into a structured diff and overall verdict (`pass`, `fail`, or `inconclusive`).
+
+**Guardrail for unreachable sources**: Any citation URL that times out, hits a network/DNS error, returns a blocked or rate-limited HTTP status (`401`, `403`, `407`, `429`, `451`), returns `5xx` or another non-2xx status, presents a bot/CAPTCHA gate, or is skipped with `--no-fetch` is explicitly labeled `inconclusive` and is never fabricated as `pass` or `fail`.
+
+```bash
+# Dry-run the verification DAG plan without fetching URLs or calling models
+gemcatch verify 8f3a1c04 --against c7b91e55 --dry-run
+
+# Compare two completed runs locally and probe citation URLs
+gemcatch verify 8f3a1c04 --against c7b91e55 --json
+
+# Cross-check with another Gemini model and fail CI on inconclusive verdicts
+gemcatch verify 8f3a1c04 --models gemini-4-neon --strict
 ```
 
 `research` calls `interactions.create({model, input, background: true})` via [`@google/genai`](https://www.npmjs.com/package/@google/genai) and keeps the returned `id`. The polling commands call `interactions.get(id)` and write the status back. Once a task completes, the text is cached in the `result` column — `gemcatch get` then answers from disk without touching the network.
@@ -556,6 +596,8 @@ Transient failures are retried with exponential backoff and full jitter, honouri
 | `GEMCATCH_WATCH_MAX_FAILS` | Consecutive poll failures before `watch`/`batch -w` give up. Default `10`. |
 | `GEMCATCH_MAX_STREAM_RECONNECTS` | Consecutive empty SSE drops before a stream gives up. Default `5`. |
 | `GEMCATCH_SEED_MAX_BYTES` | Maximum local `--seed` input size in bytes before packing. Default `104857600` (100 MiB). |
+| `GEMCATCH_LEASE_TTL_MS` | In-flight spend lease TTL in ms. Default `1800000` (30 minutes). |
+| `GEMCATCH_LEASE_WAIT_MS` | Max time in ms for `research -w` to wait for a racing lease holder to attach a task ID. Default `15000`. |
 | `GEMCATCH_BASE_URL` | Override the API endpoint (proxy/gateway/testing). |
 | `GEMCATCH_FORCE_REST` | `1` bypasses the SDK and uses raw `fetch`. |
 | `NO_COLOR` | Disable colour output. |

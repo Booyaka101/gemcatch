@@ -503,7 +503,27 @@ const server = http.createServer((req, res) => {
         // reachable in a single `get`.
         pollsLeft: /SLOW/.test(prompt) ? 2 : /FAIL|FLAKY|EMPTY|WATCHWEDGE|HARDFAIL/.test(prompt) ? 0 : 1,
         // FAIL and EMPTY both complete with no text; only FAIL is an error.
-        text: /FAIL|EMPTY/.test(prompt) ? '' : ANSWER,
+        text: /FAIL|EMPTY/.test(prompt)
+          ? ''
+          : /^Verify each claim below independently/.test(prompt)
+            ? JSON.stringify({
+                verdicts: [...prompt.matchAll(/^- (c\d+):/gm)].map((m) => ({
+                  id: m[1],
+                  verdict:
+                    body.model === 'gemini-3.8-flash'
+                      ? 'fail'
+                      : body.model === 'gemini-3.5-flash-lite'
+                        ? 'inconclusive'
+                        : 'pass',
+                  rationale:
+                    body.model === 'gemini-3.8-flash'
+                      ? 'mock conflict on claim'
+                      : body.model === 'gemini-3.5-flash-lite'
+                        ? 'mock uncertain evidence'
+                        : 'mock verified accurate',
+                })),
+              })
+            : ANSWER,
         fails: /FAIL/.test(prompt),
         // FLAKY answers the first two polls with a 503 before behaving.
         flakyLeft: /FLAKY/.test(prompt) ? 2 : 0,
@@ -1288,7 +1308,7 @@ async function submit(prompt, args, extra) {
   ok('batch submits N tasks under a single auto-generated tag, collectable via list --tag');
 
   // ---- batch --json shape ----
-  const bshape = JSON.parse(await out(['batch', bfile, '--json', '-t', 'shape-tag']));
+  const bshape = JSON.parse(await out(['batch', bfile, '--json', '-t', 'shape-tag', '--force']));
   assert.deepStrictEqual(Object.keys(bshape).sort(), ['failed', 'submitted', 'tag'], 'top-level keys');
   assert.deepStrictEqual(
     Object.keys(bshape.submitted[0]).sort(),
@@ -1317,7 +1337,7 @@ async function submit(prompt, args, extra) {
   ok('batch --separator splits multi-line prompts on a delimiter line');
 
   // ---- batch -t uses the provided tag ----
-  const ct = JSON.parse(await out(['batch', bfile, '--json', '-t', 'mytag']));
+  const ct = JSON.parse(await out(['batch', bfile, '--json', '-t', 'mytag', '--force']));
   assert.strictEqual(ct.tag, 'mytag', 'a provided tag is used verbatim, no batch- prefix');
   assert.strictEqual(JSON.parse(await out(['list', '--json', '--tag', 'mytag'])).length, 3, 'tasks land under the provided tag');
   ok('batch -t mytag tags every task with the provided tag');
@@ -1564,7 +1584,7 @@ async function submit(prompt, args, extra) {
   // and the skipped count is reported on stderr. ----
   const c6 = path.join(HOME, 'batch-hash.txt');
   fs.writeFileSync(c6, '# a comment\n#1 cause of failures?\nkeep two\n\n# another comment\n');
-  const r6 = await cli(['batch', c6, '--json']);
+  const r6 = await cli(['batch', c6, '--json', '--force']);
   const j6 = JSON.parse(r6.stdout);
   assert.deepStrictEqual(
     j6.submitted.map((s) => s.prompt),
@@ -5225,6 +5245,598 @@ async function submit(prompt, args, extra) {
     assert.strictEqual(seedSmoke.code, 0, `live-smoke --suite seed failed (${seedSmoke.code}):\n${seedSmoke.stdout}\n${seedSmoke.stderr}`);
     assert(/Live smoke suite 'seed' passed\./.test(seedSmoke.stdout), seedSmoke.stdout);
     ok('test-live-smoke.js --dry-run (exit 0), missing key (exit 2), and --suite seed --yes against mock passed');
+  }
+
+  // ---- v0.13.0: memoization, UNIQUE spend lease, empirical cost quantiles, and verify DAG ----
+  {
+    const geminiMod = require('./gemini');
+    const verifyMod = require('./verify');
+
+    // ---- (1) Content-addressed SHA-256 key determinism & sensitivity ----
+    const tmpKeyDir = fs.mkdtempSync(path.join(HOME, 'ckey-'));
+    const attachFile = path.join(tmpKeyDir, 'report.pdf');
+    fs.writeFileSync(attachFile, Buffer.from('%PDF-1.4 memoization test v1'));
+    const seedDir = path.join(tmpKeyDir, 'seed-ws');
+    fs.mkdirSync(seedDir, { recursive: true });
+    fs.writeFileSync(path.join(seedDir, 'app.js'), 'console.log("v1");\n');
+
+    const baseKeySpec = {
+      prompt: '  Compare EU AI Act\r\nvs UK guidance  ',
+      model: 'gemini-4-hydrogen',
+      systemInstruction: 'Be concise.',
+      thinkingLevel: 'high',
+      maxOutputTokens: 4096,
+      files: [{ source: attachFile, path: attachFile, type: 'document', mime_type: 'application/pdf', via: 'inline' }],
+    };
+    const key1 = geminiMod.computeContentKey(baseKeySpec);
+    const key2 = geminiMod.computeContentKey({
+      ...baseKeySpec,
+      prompt: 'Compare EU AI Act\nvs UK guidance',
+      model: 'models/GEMINI-4-HYDROGEN',
+    });
+    assert(/^[0-9a-f]{64}$/.test(key1), `content key should be 64-char sha256 hex: ${key1}`);
+    assert.strictEqual(key1, key2, 'normalized prompt and model id produce identical content keys');
+
+    const keyDiffModel = geminiMod.computeContentKey({ ...baseKeySpec, model: 'gemini-4-neon' });
+    const keyDiffSys = geminiMod.computeContentKey({ ...baseKeySpec, systemInstruction: 'Be verbose.' });
+    const keyDiffOpt = geminiMod.computeContentKey({ ...baseKeySpec, thinkingLevel: 'low' });
+    const keyDiffSlice = geminiMod.computeContentKey({
+      ...baseKeySpec,
+      files: [{ ...baseKeySpec.files[0], processing: { type: 'static', page_options: { start_page: 1, end_page: 2 } } }],
+    });
+    assert.notStrictEqual(key1, keyDiffModel, 'different model changes content key');
+    assert.notStrictEqual(key1, keyDiffSys, 'different system instruction changes content key');
+    assert.notStrictEqual(key1, keyDiffOpt, 'different thinking_level changes content key');
+    assert.notStrictEqual(key1, keyDiffSlice, 'different slice changes content key');
+
+    // Editing attachment bytes invalidates content key
+    fs.writeFileSync(attachFile, Buffer.from('%PDF-1.4 memoization test v2'));
+    const keyDiffBytes = geminiMod.computeContentKey(baseKeySpec);
+    assert.notStrictEqual(key1, keyDiffBytes, 'modifying attached file bytes changes content key');
+
+    // Editing local seed file bytes invalidates content key
+    const seedSpec = {
+      prompt: 'Audit repo',
+      agent: 'antigravity',
+      agentModel: 'gemini-4-carbon',
+      seed: { kind: 'local', source: seedDir, target: '/workspace', overwrite: true },
+    };
+    const seedKey1 = geminiMod.computeContentKey(seedSpec);
+    fs.writeFileSync(path.join(seedDir, 'app.js'), 'console.log("v2");\n');
+    const seedKey2 = geminiMod.computeContentKey(seedSpec);
+    assert.notStrictEqual(seedKey1, seedKey2, 'modifying local seed bytes changes content key');
+    ok('content-addressed SHA-256 key is deterministic and sensitive to prompt, model, options, attachment bytes, and seed bytes');
+
+    // ---- (2) Additive schema migration (0.12.0 -> 0.13.0) & direct SQLite UNIQUE spend lease unit tests ----
+    const leaseHome = path.join(HOME, 'lease-unit-home');
+    fs.mkdirSync(leaseHome, { recursive: true });
+    // Create a 0.12.0 DB lacking content_key, estimated_cost_usd, and spend_leases table
+    const preDb = new Database(path.join(leaseHome, 'tasks.db'));
+    preDb.exec(
+      "CREATE TABLE tasks (id TEXT PRIMARY KEY, prompt TEXT, interaction_id TEXT, status TEXT DEFAULT 'pending', " +
+        'result TEXT, created_at INTEGER, model TEXT, system_instruction TEXT, tag TEXT, error TEXT, usage TEXT, ' +
+        "updated_at INTEGER, agent TEXT, citations TEXT, collaborative_planning INTEGER, previous_interaction_id TEXT, " +
+        "kind TEXT DEFAULT 'task', parent_id TEXT, tools_json TEXT, attachments_json TEXT, visualization TEXT, " +
+        'images_json TEXT, thinking_level TEXT, max_output_tokens INTEGER, continuation_token TEXT, ' +
+        'last_event_id TEXT, environment_id TEXT, agent_model TEXT)'
+    );
+    preDb
+      .prepare('INSERT INTO tasks (id, prompt, interaction_id, status, result, created_at, model) VALUES (?,?,?,?,?,?,?)')
+      .run('old12001', 'legacy 0.12 row', 'int_legacy12', 'completed', 'old answer', Date.now() - 5000, 'gemini-4-hydrogen');
+    preDb.close();
+
+    // Load db.js in a fresh child-like require scoped to leaseHome via node -e or clean require cache
+    const prevHome = process.env.GEMCATCH_HOME;
+    process.env.GEMCATCH_HOME = leaseHome;
+    delete require.cache[require.resolve('./db')];
+    const leaseStore = require('./db');
+    try {
+      const legacyRow = leaseStore.getTask('old12001');
+      assert.strictEqual(legacyRow.result, 'old answer', '0.12.0 row survives migration');
+      assert.strictEqual(legacyRow.content_key, null);
+      assert.strictEqual(legacyRow.estimated_cost_usd, null);
+
+      // Atomic UNIQUE spend lease acquisition, contention, heartbeat, TTL expiry, and release
+      const lk = 'a'.repeat(64);
+      const a1 = leaseStore.acquireSpendLease(lk, { owner: 'worker-a', ttlMs: 5000, now: 1000 });
+      assert.strictEqual(a1.acquired, true, 'first owner acquires spend lease');
+      assert.strictEqual(a1.lease.expires_at, 6000);
+
+      const a2 = leaseStore.acquireSpendLease(lk, { owner: 'worker-b', ttlMs: 5000, now: 2000 });
+      assert.strictEqual(a2.acquired, false, 'second owner blocked by SQLite UNIQUE constraint');
+      assert.strictEqual(a2.lease.owner, 'worker-a');
+
+      // Heartbeat extends TTL
+      assert.strictEqual(leaseStore.heartbeatSpendLease(lk, 'worker-b', { ttlMs: 5000, now: 4000 }), false, 'wrong owner cannot heartbeat');
+      assert.strictEqual(leaseStore.heartbeatSpendLease(lk, 'worker-a', { ttlMs: 5000, now: 4000 }), true, 'active owner extends TTL');
+      assert.strictEqual(leaseStore.getSpendLease(lk, 7000).expires_at, 9000, 'extended lease still active at t=7000');
+
+      // Expired lease is atomically purged and re-acquired by worker-b
+      const a3 = leaseStore.acquireSpendLease(lk, { owner: 'worker-b', ttlMs: 5000, now: 9001 });
+      assert.strictEqual(a3.acquired, true, 'expired lease reclaimed atomically');
+      assert.strictEqual(a3.lease.owner, 'worker-b');
+
+      // Owner-guarded release
+      assert.strictEqual(leaseStore.releaseSpendLease(lk, 'worker-a'), false, 'non-owner cannot release');
+      assert.strictEqual(leaseStore.releaseSpendLease(lk, 'worker-b'), true, 'owner releases lease');
+      assert.strictEqual(leaseStore.getSpendLease(lk, 9500), null, 'released lease is gone');
+    } finally {
+      leaseStore.close();
+      delete require.cache[require.resolve('./db')];
+      if (prevHome === undefined) delete process.env.GEMCATCH_HOME;
+      else process.env.GEMCATCH_HOME = prevHome;
+    }
+    ok('0.12.0 -> 0.13.0 schema migration and atomic SQLite UNIQUE spend lease (acquire, contend, heartbeat, expire, release) verified');
+
+    // ---- (3) CLI end-to-end memoization, --no-cache, --force, agent cache hit, batch dedupe, and concurrent spend lease race ----
+    const memoHome = path.join(HOME, 'memo-cli-home');
+    const memoEnv = { GEMCATCH_HOME: memoHome };
+
+    const bodiesBeforeMemo = bodies.length;
+    const firstMemo = await cli(['research', 'Memoized solar report', '-w', '--json'], { env: memoEnv });
+    const firstMemoJson = JSON.parse(firstMemo.stdout);
+    assert.strictEqual(firstMemoJson.status, 'completed');
+    assert.strictEqual(bodies.length, bodiesBeforeMemo + 1, 'initial run submits once');
+
+    // Second identical run hits SQLite memoization cache with ZERO API calls
+    const hitMemo = await cli(['research', '  Memoized solar report  ', '--json'], { env: memoEnv });
+    const hitMemoJson = JSON.parse(hitMemo.stdout);
+    assert.strictEqual(hitMemoJson.cached, true, 'identical normalized prompt is served from memoization cache');
+    assert.strictEqual(hitMemoJson.id, firstMemoJson.id);
+    assert.strictEqual(bodies.length, bodiesBeforeMemo + 1, 'cache hit makes zero API requests');
+
+    // Watch mode cache hit also serves immediately with zero spend
+    const hitWatch = await cli(['research', 'Memoized solar report', '-w'], { env: memoEnv });
+    assert.strictEqual(hitWatch.stdout.trim(), ANSWER);
+    assert(/Cache hit:.*0 spend/.test(hitWatch.stderr), hitWatch.stderr);
+    assert.strictEqual(bodies.length, bodiesBeforeMemo + 1);
+
+    // Dry-run surfaces cache_hit and content_key
+    const memoDry = JSON.parse(await out(['research', 'Memoized solar report', '--dry-run', '--json'], { env: memoEnv }));
+    assert.strictEqual(memoDry.cache_hit.id, firstMemoJson.id);
+    assert(/^[0-9a-f]{64}$/.test(memoDry.content_key));
+
+    // --no-cache bypasses completed cache and submits fresh
+    const noCacheRun = JSON.parse(await out(['research', 'Memoized solar report', '--no-cache', '--json'], { env: memoEnv }));
+    assert.notStrictEqual(noCacheRun.id, firstMemoJson.id, '--no-cache submits a fresh task');
+    assert.strictEqual(noCacheRun.cached, undefined);
+    assert.strictEqual(bodies.length, bodiesBeforeMemo + 2);
+    // Complete the --no-cache run so its lease releases
+    await out(['watch', noCacheRun.id, '-i', '0.05'], { env: memoEnv });
+
+    // Agent memoization: completed Deep Research run serves from cache WITHOUT requiring --yes on non-TTY!
+    const agBodiesBefore = bodies.length;
+    const agFirst = JSON.parse(
+      await out(['research', 'Agent cached topic', '--agent', 'deep-research', '--yes', '-w', '--json'], { env: memoEnv })
+    );
+    assert.strictEqual(agFirst.status, 'completed');
+    assert.strictEqual(bodies.length, agBodiesBefore + 1);
+    const agCached = JSON.parse(
+      await out(['research', 'Agent cached topic', '--agent', 'deep-research', '--json'], { env: memoEnv })
+    );
+    assert.strictEqual(agCached.cached, true, 'completed agent task hits cache with zero spend and no --yes prompt');
+    assert.strictEqual(agCached.id, agFirst.id);
+    assert.strictEqual(bodies.length, agBodiesBefore + 1);
+
+    // In-flight spend lease: fire-and-forget SLOW task holds lease; second call does not double-spend; -w attaches and finishes
+    const leaseBodiesBefore = bodies.length;
+    const slowLease1 = JSON.parse(await out(['research', 'SLOW leased duplicate test', '--json'], { env: memoEnv }));
+    assert.strictEqual(bodies.length, leaseBodiesBefore + 1);
+    const slowLease2 = JSON.parse(await out(['research', 'SLOW leased duplicate test', '--json'], { env: memoEnv }));
+    assert.strictEqual(slowLease2.lease_held, true, 'duplicate in-flight submit returns active spend lease');
+    assert.strictEqual(slowLease2.id, slowLease1.id);
+    assert.strictEqual(bodies.length, leaseBodiesBefore + 1, 'duplicate in-flight call makes zero extra API submits');
+
+    // -w attaches to the in-flight leased task and completes it without submitting a second interaction
+    const attachedWatch = await cli(['research', 'SLOW leased duplicate test', '-w'], { env: memoEnv });
+    assert.strictEqual(attachedWatch.stdout.trim(), ANSWER);
+    assert(/attaching watch \(no double-spend\)/i.test(attachedWatch.stderr), attachedWatch.stderr);
+    assert.strictEqual(bodies.length, leaseBodiesBefore + 1, 'watch attachment made zero extra API submits');
+
+    // Once completed, the lease row is released and the next run hits memoization cache
+    const leaseDbCheck = new Database(path.join(memoHome, 'tasks.db'));
+    const remainingLeases = leaseDbCheck.prepare('SELECT COUNT(*) AS n FROM spend_leases WHERE task_id = ?').get(slowLease1.id).n;
+    leaseDbCheck.close();
+    assert.strictEqual(remainingLeases, 0, 'completed task releases its spend lease');
+
+    // Failed submit releases lease immediately so retry is not blocked
+    const failSubmitErr = await cli(['research', 'retryable after bad key', '--json'], {
+      env: { ...memoEnv, GEMINI_API_KEY: 'WRONG' },
+    }).catch((e) => e);
+    assert.notStrictEqual(failSubmitErr.code, 0);
+    const afterFailOk = JSON.parse(await out(['research', 'retryable after bad key', '--json'], { env: memoEnv }));
+    assert(afterFailOk.id && !afterFailOk.lease_held, 'failed submit released spend lease so retry succeeded');
+    await out(['watch', afterFailOk.id, '-i', '0.05'], { env: memoEnv });
+
+    // Concurrent race: two simultaneous CLI processes for the exact same prompt -> EXACTLY 1 API submit!
+    const raceBodiesBefore = bodies.length;
+    const [rA, rB] = await Promise.all([
+      cli(['research', 'SLOW concurrent unique lease race', '--json'], { env: memoEnv }),
+      cli(['research', 'SLOW concurrent unique lease race', '--json'], { env: memoEnv }),
+    ]);
+    const jA = JSON.parse(rA.stdout);
+    const jB = JSON.parse(rB.stdout);
+    assert.strictEqual(bodies.length, raceBodiesBefore + 1, 'concurrent duplicate jobs hit UNIQUE spend lease and submit exactly once');
+    const winners = [jA, jB].filter((x) => !x.lease_held);
+    const losers = [jA, jB].filter((x) => x.lease_held);
+    assert.strictEqual(winners.length, 1, 'exactly one concurrent process acquires the spend lease');
+    assert.strictEqual(losers.length, 1, 'the racing process sees lease_held=true');
+
+    // --force bypasses active spend lease and submits a fresh request
+    const forced = JSON.parse(await out(['research', 'SLOW concurrent unique lease race', '--force', '--json'], { env: memoEnv }));
+    assert(!forced.lease_held && forced.id !== winners[0].id, '--force bypasses active spend lease');
+    assert.strictEqual(bodies.length, raceBodiesBefore + 2);
+
+    // Batch deduplication: cached + in-file duplicate + fresh prompt submits ONLY fresh prompt once
+    const mixFile = path.join(HOME, 'batch-memo-mix.txt');
+    fs.writeFileSync(mixFile, 'Memoized solar report\nBrand new batch item\nBrand new batch item\n');
+    const batchBodiesBefore = bodies.length;
+    const mixJson = JSON.parse(await out(['batch', mixFile, '--json'], { env: memoEnv }));
+    assert.strictEqual(mixJson.submitted.length, 1, 'only the single net new prompt is submitted');
+    assert.strictEqual(mixJson.cached.length, 1, 'completed prompt served from cache');
+    assert.strictEqual(mixJson.in_flight.length, 1, 'duplicate prompt within same batch file deduplicated');
+    assert.strictEqual(bodies.length, batchBodiesBefore + 1, 'batch made exactly 1 API request');
+    ok('CLI memoization (--no-cache/--force), agent 0-spend cache hit, batch dedupe, and concurrent UNIQUE spend lease race verified');
+
+    // ---- (4) Empirical cost quantiles (unit + stats + pre-flight --dry-run / confirmSpend) ----
+    const dist = geminiMod.summarizeDistribution([0.01, 0.02, 0.03, 0.04, 0.1], 6);
+    assert.strictEqual(dist.count, 5);
+    assert.strictEqual(dist.min, 0.01);
+    assert.strictEqual(dist.p50, 0.03);
+    assert.strictEqual(dist.p75, 0.04);
+    assert.strictEqual(dist.p90, 0.076);
+    assert.strictEqual(dist.p95, 0.088);
+    assert.strictEqual(dist.max, 0.1);
+    assert.strictEqual(dist.mean, 0.04);
+
+    const qHome = path.join(HOME, 'quantiles-home');
+    await out(['stats', '--json'], { env: { GEMCATCH_HOME: qHome } });
+    const qDb = new Database(path.join(qHome, 'tasks.db'));
+    const qIns = qDb.prepare(
+      'INSERT INTO tasks (id, prompt, interaction_id, status, result, created_at, updated_at, model, agent, agent_model, kind, usage, estimated_cost_usd) ' +
+        'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+    );
+    const nowTs = Date.now();
+    // 5 completed gemini-4-hydrogen tasks with escalating token usage -> known USD costs:
+    // input $1.5/1M, output $7.5/1M:
+    // 10k in + 2k out = 0.015 + 0.015 = $0.03
+    // 20k in + 4k out = $0.06
+    // 30k in + 6k out = $0.09
+    // 40k in + 8k out = $0.12
+    // 100k in + 20k out = $0.30
+    const hydroSamples = [1, 2, 3, 4, 10];
+    hydroSamples.forEach((mult, idx) => {
+      qIns.run(
+        `qh00000${idx}`,
+        `q prompt ${idx}`,
+        `int_qh_${idx}`,
+        'completed',
+        'ok',
+        nowTs + idx,
+        nowTs + idx,
+        'gemini-4-hydrogen',
+        null,
+        null,
+        'task',
+        JSON.stringify({ input_tokens: 10000 * mult, output_tokens: 2000 * mult, total_tokens: 12000 * mult }),
+        null
+      );
+    });
+    // 3 completed deep-research tasks with explicit recorded estimated_cost_usd
+    [1.2, 2.0, 2.8].forEach((usd, idx) => {
+      qIns.run(
+        `qd00000${idx}`,
+        `dr q ${idx}`,
+        `int_qd_${idx}`,
+        'completed',
+        'report',
+        nowTs + 20 + idx,
+        nowTs + 20 + idx,
+        null,
+        'deep-research-preview-04-2026',
+        null,
+        'task',
+        null,
+        usd
+      );
+    });
+    qDb.close();
+
+    const qStatsJson = JSON.parse(await out(['stats', '--json'], { env: { GEMCATCH_HOME: qHome } }));
+    assert(qStatsJson.cost_quantiles && qStatsJson.cost_quantiles.by_target.length === 2, JSON.stringify(qStatsJson.cost_quantiles));
+    const hydroQ = qStatsJson.cost_quantiles.by_target.find((b) => b.model === 'gemini-4-hydrogen');
+    assert.strictEqual(hydroQ.usd.count, 5);
+    assert.strictEqual(hydroQ.usd.p50, 0.09);
+    assert.strictEqual(hydroQ.usd.p75, 0.12);
+    assert.strictEqual(hydroQ.usd.p90, 0.228);
+    assert.strictEqual(hydroQ.usd.p95, 0.264);
+    const drQ = qStatsJson.cost_quantiles.by_target.find((b) => b.agent === 'deep-research-preview-04-2026');
+    assert.strictEqual(drQ.usd.p50, 2.0);
+    assert.strictEqual(drQ.usd.p95, 2.72);
+
+    const qStatsHuman = await out(['stats'], { env: { GEMCATCH_HOME: qHome } });
+    assert(/Cost quantiles \(completed runs\):/.test(qStatsHuman), qStatsHuman);
+    assert(/gemini-4-hydrogen.*5 run\(s\).*p50 \$0\.090000.*p90 \$0\.228000.*p95 \$0\.264000/.test(qStatsHuman), qStatsHuman);
+
+    // Pre-flight --dry-run (model + agent) and spend confirmation show empirical quantiles
+    const modelDryQ = await out(['research', 'fresh estimate check', '--dry-run'], { env: { GEMCATCH_HOME: qHome } });
+    assert(/Empirical cost \(5 completed run\(s\) on gemini-4-hydrogen\): p50 \$0\.090000/.test(modelDryQ), modelDryQ);
+    const modelDryQJson = JSON.parse(
+      await out(['research', 'fresh estimate check', '--dry-run', '--json'], { env: { GEMCATCH_HOME: qHome } })
+    );
+    assert.strictEqual(modelDryQJson.empirical_cost_quantiles.usd.p95, 0.264);
+    const agentDryQ = await out(['research', 'fresh dr check', '--agent', 'deep-research', '--dry-run'], {
+      env: { GEMCATCH_HOME: qHome },
+    });
+    assert(/Empirical cost \(3 completed run\(s\) on deep-research-preview-04-2026\): p50 \$2\.000000/.test(agentDryQ), agentDryQ);
+    ok('empirical cost quantiles (p50/p75/p90/p95) verified in unit math, stats, and pre-flight dry-run/spend estimation');
+
+    // ---- (5) verify DAG unit tests (injectable fetchImpl & modelRunner: pass, fail/conflict, and unreachable=inconclusive) ----
+    // Linear stripHtml: drops script/style blocks even with trailing whitespace in closing tag, and decodes entities in one pass
+    assert.strictEqual(
+      verifyMod.stripHtml('<p>Hello<script type="text/javascript">var x=1;</script > <STYLE>.a{}</STYLE\t>World &amp;lt;ok&amp;gt; &quot;hi&quot; &#39;yo&#39;</p>'),
+      'Hello World &lt;ok&gt; "hi" \'yo\'',
+      'stripHtml must handle closing-tag whitespace and avoid double-unescaping entities'
+    );
+
+    const makeRes = (status, body, contentType = 'text/html') => ({
+      ok: status >= 200 && status < 300,
+      status,
+      headers: { get: (k) => (k.toLowerCase() === 'content-type' ? contentType : null) },
+      text: async () => body,
+    });
+
+    // 5a. PASS path: reachable 200 OK corroborating claim + agreeing cross-model runner
+    const passReport = await verifyMod.runVerificationDag(
+      {
+        id: 't_pass',
+        prompt: 'When do EU AI Act high-risk obligations begin?',
+        model: 'gemini-4-hydrogen',
+        text: 'The EU AI Act phases in high-risk obligations from August 2026 across member states [1].',
+        citations: [{ title: 'EUR-Lex EU AI Act', url: 'https://example.test/eu-ai-act' }],
+      },
+      {
+        models: ['gemini-4-neon'],
+        fetchImpl: async () =>
+          makeRes(200, '<html><body><p>The EU AI Act phases in high-risk obligations from August 2026 across member states.</p></body></html>'),
+        modelRunner: async () => ({
+          verdicts: [{ id: 'c1', verdict: 'pass', rationale: 'Confirmed August 2026 effective date.' }],
+        }),
+      }
+    );
+    assert.strictEqual(passReport.verdict, 'pass', JSON.stringify(passReport));
+    assert.strictEqual(passReport.summary.claims_pass, 1);
+    assert.strictEqual(passReport.summary.citations_pass, 1);
+    assert.strictEqual(passReport.dag.nodes.length, 4);
+    assert.strictEqual(passReport.dag.edges.length, 5);
+    assert.strictEqual(passReport.diff.agreements.length, 1);
+
+    // 5b. FAIL / CONFLICT path: cross-model conflict + contradicting reachable source
+    const failReport = await verifyMod.runVerificationDag(
+      {
+        id: 't_fail',
+        prompt: 'Check EU AI Act timeline',
+        model: 'gemini-4-hydrogen',
+        text: 'The EU AI Act phases in high-risk obligations from August 2026 across member states [1].',
+        citations: [{ title: 'EUR-Lex EU AI Act', url: 'https://example.test/eu-ai-act-conflict' }],
+      },
+      {
+        models: ['gemini-4-neon'],
+        comparisons: [
+          {
+            id: 't_other',
+            label: 'gemini-3.8-flash (t_other)',
+            model: 'gemini-3.8-flash',
+            text: 'The EU AI Act phases in high-risk obligations from January 2031 across member states.',
+            citations: [{ title: 'Other source', url: 'https://example.test/other' }],
+          },
+        ],
+        fetchImpl: async () =>
+          makeRes(200, '<html><body><p>The EU AI Act phases in high-risk obligations from January 2031 across member states.</p></body></html>'),
+        modelRunner: async () => ({
+          verdicts: [{ id: 'c1', verdict: 'fail', rationale: 'Date contradicts official schedule.' }],
+        }),
+      }
+    );
+    assert.strictEqual(failReport.verdict, 'fail', JSON.stringify(failReport));
+    assert.strictEqual(failReport.summary.claims_fail, 1);
+    assert.strictEqual(failReport.summary.citations_fail, 1);
+    assert.strictEqual(failReport.diff.conflicts.length, 1);
+    assert.strictEqual(failReport.citations[0].reason, 'source_contradiction');
+
+    // 5c. CRITICAL GUARDRAIL: Unreachable / timed-out / blocked / 401 / 403 / 404 / 429 / 503 / CAPTCHA / network error / --no-fetch
+    // MUST ALWAYS be explicitly labeled `inconclusive` (NEVER fabricated as pass or fail!)
+    const unreachableCases = [
+      ['network_error', async () => { throw new Error('connect ECONNREFUSED 127.0.0.1:9'); }],
+      ['timeout', async () => { const e = new Error('The operation was aborted due to timeout'); e.name = 'TimeoutError'; throw e; }],
+      ['blocked', async () => makeRes(403, 'Forbidden')],
+      ['blocked', async () => makeRes(429, 'Too Many Requests')],
+      ['blocked', async () => makeRes(401, 'Unauthorized')],
+      ['server_error', async () => makeRes(503, 'Service Unavailable')],
+      ['unreachable_status', async () => makeRes(404, 'Not Found')],
+      ['blocked', async () => makeRes(200, '<html><body>Just a moment... Verify you are human</body></html>')],
+    ];
+    for (const [expectedReason, fakeFetch] of unreachableCases) {
+      const incReport = await verifyMod.runVerificationDag(
+        {
+          id: 't_inc',
+          prompt: 'Check citation guardrail',
+          model: 'gemini-4-hydrogen',
+          text: 'The EU AI Act phases in high-risk obligations from August 2026 across member states [1].',
+          citations: [{ title: 'Guarded source', url: 'https://example.test/guarded?token=SEKRIT-VERIFY-99' }],
+        },
+        {
+          fetchImpl: fakeFetch,
+          models: ['gemini-4-neon'],
+          modelRunner: async () => ({
+            verdicts: [{ id: 'c1', verdict: 'pass', rationale: 'Model agrees, but cited URL is unreachable.' }],
+          }),
+        }
+      );
+      assert.strictEqual(incReport.citations[0].verdict, 'inconclusive', `${expectedReason} must be inconclusive, not pass/fail`);
+      assert.strictEqual(incReport.citations[0].reason, expectedReason, `expected reason ${expectedReason}`);
+      assert.strictEqual(incReport.claims[0].verdict, 'inconclusive', 'cited claim with unreachable URL must remain inconclusive');
+      assert.strictEqual(incReport.verdict, 'inconclusive', 'overall verdict must be inconclusive, never fabricated pass/fail');
+      assert(!JSON.stringify(incReport).includes('SEKRIT-VERIFY-99'), 'URL token must be masked in verify report');
+    }
+
+    // Also verify --no-fetch (skipFetch) and erroring modelRunner both yield inconclusive
+    const skippedReport = await verifyMod.runVerificationDag(
+      {
+        id: 't_skip',
+        prompt: 'Skip fetch check',
+        text: 'Quantum error correction reduced logical error rates below threshold in 2026 [1].',
+        citations: [{ title: 'Paper', url: 'https://example.test/paper' }],
+      },
+      {
+        skipFetch: true,
+        models: ['gemini-4-neon'],
+        modelRunner: async () => { throw new Error('simulated verifier outage'); },
+      }
+    );
+    assert.strictEqual(skippedReport.verdict, 'inconclusive');
+    assert.strictEqual(skippedReport.citations[0].reason, 'fetch_skipped');
+    assert.strictEqual(skippedReport.claims[0].cross_model[0].verdict, 'inconclusive');
+    ok('verify.js DAG unit tests: pass, fail/conflict, and every unreachable/timeout/blocked/CAPTCHA/error=inconclusive guardrail verified');
+
+    // ---- (6) End-to-end CLI `gemcatch verify` against local mock citation HTTP server + mock Interactions API ----
+    const citationServer = http.createServer((req, res) => {
+      if (req.url === '/ok-eu') {
+        res.writeHead(200, { 'Content-Type': 'text/html' });
+        res.end('<html><body>The EU AI Act phases in high-risk obligations from August 2026 across member states.</body></html>');
+      } else if (req.url === '/blocked-403') {
+        res.writeHead(403, { 'Content-Type': 'text/plain' });
+        res.end('Access denied');
+      } else if (req.url === '/slow-timeout') {
+        setTimeout(() => {
+          if (!res.writableEnded) {
+            res.writeHead(200, { 'Content-Type': 'text/plain' });
+            res.end('too late');
+          }
+        }, 2000).unref();
+      } else {
+        res.writeHead(404, { 'Content-Type': 'text/plain' });
+        res.end('Not found');
+      }
+    });
+    await new Promise((r) => citationServer.listen(0, '127.0.0.1', r));
+    const citeBase = `http://127.0.0.1:${citationServer.address().port}`;
+    try {
+      const vHome = path.join(HOME, 'verify-cli-home');
+      await out(['stats', '--json'], { env: { GEMCATCH_HOME: vHome } });
+      const vDb = new Database(path.join(vHome, 'tasks.db'));
+      const vIns = vDb.prepare(
+        'INSERT INTO tasks (id, prompt, interaction_id, status, result, citations, created_at, updated_at, model, kind) ' +
+          'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+      );
+      const tNow = Date.now();
+      vIns.run(
+        'verok001',
+        'EU AI Act timeline',
+        'int_v1',
+        'completed',
+        'The EU AI Act phases in high-risk obligations from August 2026 across member states [1].',
+        JSON.stringify([{ title: 'EU Official', url: `${citeBase}/ok-eu` }]),
+        tNow,
+        tNow,
+        'gemini-4-hydrogen',
+        'task'
+      );
+      vIns.run(
+        'verag002',
+        'EU AI Act timeline',
+        'int_v2',
+        'completed',
+        'The EU AI Act phases in high-risk obligations from August 2026 across member states.',
+        JSON.stringify([{ title: 'EU Official', url: `${citeBase}/ok-eu` }]),
+        tNow + 1,
+        tNow + 1,
+        'gemini-4-neon',
+        'task'
+      );
+      vIns.run(
+        'vercf003',
+        'EU AI Act timeline',
+        'int_v3',
+        'completed',
+        'The EU AI Act phases in high-risk obligations from January 2031 across member states.',
+        JSON.stringify([{ title: 'Alt Source', url: `${citeBase}/other` }]),
+        tNow + 2,
+        tNow + 2,
+        'gemini-3.8-flash',
+        'task'
+      );
+      vIns.run(
+        'verin004',
+        'Blocked & timed out citations',
+        'int_v4',
+        'completed',
+        'The EU AI Act phases in high-risk obligations from August 2026 across member states [1][2].',
+        JSON.stringify([
+          { title: 'Blocked Doc', url: `${citeBase}/blocked-403` },
+          { title: 'Slow Doc', url: `${citeBase}/slow-timeout` },
+        ]),
+        tNow + 3,
+        tNow + 3,
+        'gemini-4-hydrogen',
+        'task'
+      );
+      vDb.close();
+
+      // --dry-run plan
+      const vDry = JSON.parse(
+        await out(['verify', 'verok001', '--against', 'verag002', '--models', 'gemini-4-neon', '--dry-run', '--json'], {
+          env: { GEMCATCH_HOME: vHome },
+        })
+      );
+      assert.strictEqual(vDry.dry_run, true);
+      assert.strictEqual(vDry.claims_count, 1);
+      assert.strictEqual(vDry.dag.nodes.length, 4);
+
+      // PASS CLI run (--against matching task + reachable local citation server)
+      const vPass = JSON.parse(
+        await out(['verify', 'verok001', '--against', 'verag002', '--json'], { env: { GEMCATCH_HOME: vHome } })
+      );
+      assert.strictEqual(vPass.verdict, 'pass');
+      assert.strictEqual(vPass.diff.citations.shared.length, 1);
+
+      // FAIL CLI run (--against conflicting task -> exits 1)
+      const vFail = await cli(['verify', 'verok001', '--against', 'vercf003', '--json'], {
+        env: { GEMCATCH_HOME: vHome },
+      }).catch((e) => e);
+      assert.strictEqual(vFail.code, 1, 'verify exits 1 on conflict/fail');
+      const vFailJson = JSON.parse(vFail.stdout);
+      assert.strictEqual(vFailJson.verdict, 'fail');
+      assert.strictEqual(vFailJson.diff.conflicts.length, 1);
+
+      // INCONCLUSIVE CLI run (blocked 403 + timed-out URL -> exits 0 default, exits 2 with --strict)
+      const vInc = JSON.parse(
+        await out(['verify', 'verin004', '--timeout', '150', '--json'], { env: { GEMCATCH_HOME: vHome } })
+      );
+      assert.strictEqual(vInc.verdict, 'inconclusive');
+      assert.strictEqual(vInc.citations.length, 2);
+      assert(vInc.citations.every((c) => c.verdict === 'inconclusive'), JSON.stringify(vInc.citations));
+      assert.strictEqual(vInc.citations[0].reason, 'blocked');
+      assert.strictEqual(vInc.citations[1].reason, 'timeout');
+
+      const vStrict = await cli(['verify', 'verin004', '--timeout', '150', '--strict'], {
+        env: { GEMCATCH_HOME: vHome },
+      }).catch((e) => e);
+      assert.strictEqual(vStrict.code, 2, 'verify --strict exits 2 on inconclusive');
+      assert(/INCONCLUSIVE/.test(vStrict.stdout), vStrict.stdout);
+
+      // Live cross-model CLI verification via mock Interactions API (--models gemini-4-neon,gemini-3.8-flash)
+      const vModelsFail = await cli(['verify', 'verok001', '--models', 'gemini-4-neon,gemini-3.8-flash', '--json'], {
+        env: { GEMCATCH_HOME: vHome },
+      }).catch((e) => e);
+      assert.strictEqual(vModelsFail.code, 1, 'verify --models detects gemini-3.8-flash conflict and exits 1');
+      const vModelsJson = JSON.parse(vModelsFail.stdout);
+      assert.strictEqual(vModelsJson.verdict, 'fail');
+      assert.strictEqual(vModelsJson.summary.models_compared.length, 2);
+      ok('CLI gemcatch verify (--dry-run, --against pass/fail, blocked/timeout=inconclusive, --strict exit 2, --models) verified');
+    } finally {
+      citationServer.close();
+    }
   }
 
   server.close();

@@ -5,12 +5,13 @@ const os = require('os');
 const path = require('path');
 const crypto = require('crypto');
 const Database = require('better-sqlite3');
-const { PENDING, TERMINAL, RESUMABLE } = require('./status');
+const { PENDING, TERMINAL, RESUMABLE, isDone } = require('./status');
 const DONE = TERMINAL.concat(RESUMABLE);
 
 // GEMCATCH_HOME lets tests and power users relocate the store.
 const HOME = process.env.GEMCATCH_HOME || path.join(os.homedir(), '.gemcatch');
 const DB_PATH = path.join(HOME, 'tasks.db');
+const DEFAULT_LEASE_TTL_MS = Number(process.env.GEMCATCH_LEASE_TTL_MS) || 30 * 60 * 1000;
 
 // The v1 shape. Never change this -- migrations below carry it forward, so an
 // old tasks.db keeps opening cleanly.
@@ -61,7 +62,19 @@ const MIGRATIONS = [
   ['last_event_id', 'TEXT'],
   ['environment_id', 'TEXT'],
   ['agent_model', 'TEXT'],
+  // 0.13.0: content-addressed task memoization key and empirical USD cost.
+  ['content_key', 'TEXT'],
+  ['estimated_cost_usd', 'REAL'],
 ];
+
+const LEASE_SCHEMA =
+  'CREATE TABLE IF NOT EXISTS spend_leases (' +
+  'content_key TEXT NOT NULL UNIQUE, ' +
+  'owner TEXT NOT NULL, ' +
+  'task_id TEXT, ' +
+  'acquired_at INTEGER NOT NULL, ' +
+  'heartbeat_at INTEGER NOT NULL, ' +
+  'expires_at INTEGER NOT NULL)';
 
 let _db = null;
 
@@ -72,6 +85,10 @@ function migrate(d) {
   }
   d.exec('CREATE INDEX IF NOT EXISTS idx_tasks_created_at ON tasks (created_at DESC)');
   d.exec('CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks (status)');
+  d.exec('CREATE INDEX IF NOT EXISTS idx_tasks_content_key ON tasks (content_key, status, created_at DESC)');
+  d.exec(LEASE_SCHEMA);
+  d.exec('CREATE INDEX IF NOT EXISTS idx_spend_leases_expires_at ON spend_leases (expires_at)');
+  d.exec('CREATE INDEX IF NOT EXISTS idx_spend_leases_task_id ON spend_leases (task_id)');
 }
 
 function db() {
@@ -98,6 +115,10 @@ function newId() {
   return crypto.randomUUID().slice(0, 8);
 }
 
+function newLeaseOwner() {
+  return `pid-${process.pid}-${crypto.randomUUID().slice(0, 8)}`;
+}
+
 function createTask(fields) {
   const t = fields || {};
   const id = newId();
@@ -107,11 +128,11 @@ function createTask(fields) {
       'INSERT INTO tasks (id, prompt, status, created_at, updated_at, model, system_instruction, tag, agent, ' +
         'kind, parent_id, collaborative_planning, previous_interaction_id, ' +
         'tools_json, attachments_json, visualization, images_json, thinking_level, ' +
-        'max_output_tokens, continuation_token, last_event_id, environment_id, agent_model) ' +
+        'max_output_tokens, continuation_token, last_event_id, environment_id, agent_model, content_key, estimated_cost_usd) ' +
         'VALUES (@id, @prompt, @status, @now, @now, @model, @system_instruction, @tag, @agent, ' +
         '@kind, @parent_id, @collaborative_planning, @previous_interaction_id, ' +
         '@tools_json, @attachments_json, @visualization, @images_json, @thinking_level, ' +
-        '@max_output_tokens, @continuation_token, @last_event_id, @environment_id, @agent_model)'
+        '@max_output_tokens, @continuation_token, @last_event_id, @environment_id, @agent_model, @content_key, @estimated_cost_usd)'
     )
     .run({
       id,
@@ -138,6 +159,8 @@ function createTask(fields) {
       last_event_id: t.lastEventId || null,
       environment_id: t.environmentId || null,
       agent_model: t.agentModel || null,
+      content_key: t.contentKey || null,
+      estimated_cost_usd: typeof t.estimatedCostUsd === 'number' && Number.isFinite(t.estimatedCostUsd) ? t.estimatedCostUsd : null,
     });
   return id;
 }
@@ -190,7 +213,17 @@ function setStatus(id, status, extra) {
     ['status = @status'],
     { status },
     extra,
-    ['result', 'error', 'usage', 'citations', 'images_json', 'continuation_token', 'last_event_id', 'environment_id']
+    [
+      'result',
+      'error',
+      'usage',
+      'citations',
+      'images_json',
+      'continuation_token',
+      'last_event_id',
+      'environment_id',
+      'estimated_cost_usd',
+    ]
   );
 }
 
@@ -230,6 +263,7 @@ function activeTasks() {
 }
 
 function removeTask(id) {
+  db().prepare('DELETE FROM spend_leases WHERE task_id = ?').run(id);
   return db().prepare('DELETE FROM tasks WHERE id = ?').run(id).changes > 0;
 }
 
@@ -243,8 +277,14 @@ function prunableTasks(beforeMs) {
 
 function removeMany(ids) {
   if (!ids.length) return 0;
+  const delLease = db().prepare('DELETE FROM spend_leases WHERE task_id = ?');
   const del = db().prepare('DELETE FROM tasks WHERE id = ?');
-  return db().transaction((list) => list.reduce((n, id) => n + del.run(id).changes, 0))(ids);
+  return db().transaction((list) =>
+    list.reduce((n, id) => {
+      delLease.run(id);
+      return n + del.run(id).changes;
+    }, 0)
+  )(ids);
 }
 
 function counts() {
@@ -286,10 +326,169 @@ function kindCounts() {
 function usageRows() {
   return db()
     .prepare(
-      'SELECT id, model, agent, agent_model, status, kind, parent_id, usage FROM tasks ' +
+      'SELECT id, model, agent, agent_model, status, kind, parent_id, usage, estimated_cost_usd FROM tasks ' +
         'WHERE interaction_id IS NOT NULL AND usage IS NOT NULL ORDER BY created_at ASC'
     )
     .all();
+}
+
+// Completed tasks that reached the server, used for empirical cost quantiles.
+function completedCostRows(opts) {
+  const o = opts || {};
+  const where = ["status = 'completed'", 'interaction_id IS NOT NULL'];
+  const params = {};
+  if (o.model) {
+    where.push('model = @model');
+    params.model = o.model;
+  }
+  if (o.agent) {
+    where.push('agent = @agent');
+    params.agent = o.agent;
+  }
+  if (o.agentModel) {
+    where.push('agent_model = @agent_model');
+    params.agent_model = o.agentModel;
+  }
+  return db()
+    .prepare(
+      `SELECT id, model, agent, agent_model, status, kind, usage, estimated_cost_usd, created_at FROM tasks ` +
+        `WHERE ${where.join(' AND ')} ORDER BY created_at ASC`
+    )
+    .all(params);
+}
+
+// --- content-addressed memoization & atomic UNIQUE spend leases -----------
+
+function latestByContentKey(contentKey, predicateSql, extraParams) {
+  if (!contentKey) return null;
+  return (
+    db()
+      .prepare(
+        `SELECT * FROM tasks WHERE content_key = ? AND ${predicateSql} ORDER BY created_at DESC, rowid DESC LIMIT 1`
+      )
+      .get(contentKey, ...(extraParams || [])) || null
+  );
+}
+
+function findCachedTask(contentKey) {
+  return latestByContentKey(contentKey, "status = 'completed' AND result IS NOT NULL");
+}
+
+function findInFlightTask(contentKey) {
+  const marks = DONE.map(() => '?').join(', ');
+  return latestByContentKey(contentKey, `interaction_id IS NOT NULL AND status NOT IN (${marks})`, DONE);
+}
+
+function acquireSpendLease(contentKey, opts) {
+  if (!contentKey) throw new Error('contentKey is required to acquire a spend lease');
+  const o = opts || {};
+  const now = typeof o.now === 'number' && Number.isFinite(o.now) ? o.now : Date.now();
+  const ttlMs = typeof o.ttlMs === 'number' && Number.isFinite(o.ttlMs) && o.ttlMs > 0 ? o.ttlMs : DEFAULT_LEASE_TTL_MS;
+  const owner = o.owner || newLeaseOwner();
+  const taskId = o.taskId || null;
+  const expiresAt = now + ttlMs;
+  const d = db();
+
+  const runImmediate = d.transaction(() => {
+    d.prepare('DELETE FROM spend_leases WHERE content_key = ? AND expires_at <= ?').run(contentKey, now);
+    const existing = d.prepare('SELECT * FROM spend_leases WHERE content_key = ?').get(contentKey);
+    if (existing && existing.task_id) {
+      const linked = d.prepare('SELECT status FROM tasks WHERE id = ?').get(existing.task_id);
+      if (!linked || isDone(linked.status)) {
+        d.prepare('DELETE FROM spend_leases WHERE content_key = ?').run(contentKey);
+      }
+    }
+    try {
+      d.prepare(
+        'INSERT INTO spend_leases (content_key, owner, task_id, acquired_at, heartbeat_at, expires_at) ' +
+          'VALUES (?, ?, ?, ?, ?, ?)'
+      ).run(contentKey, owner, taskId, now, now, expiresAt);
+      return {
+        acquired: true,
+        lease: {
+          content_key: contentKey,
+          owner,
+          task_id: taskId,
+          acquired_at: now,
+          heartbeat_at: now,
+          expires_at: expiresAt,
+        },
+      };
+    } catch (err) {
+      if (err && typeof err.code === 'string' && err.code.startsWith('SQLITE_CONSTRAINT')) {
+        const holder = d.prepare('SELECT * FROM spend_leases WHERE content_key = ?').get(contentKey);
+        return { acquired: false, lease: holder || null };
+      }
+      throw err;
+    }
+  });
+
+  return runImmediate.immediate();
+}
+
+function attachLeaseTask(contentKey, owner, taskId, now) {
+  if (!contentKey || !owner || !taskId) return false;
+  const at = typeof now === 'number' && Number.isFinite(now) ? now : Date.now();
+  return (
+    db()
+      .prepare('UPDATE spend_leases SET task_id = ?, heartbeat_at = ? WHERE content_key = ? AND owner = ?')
+      .run(taskId, at, contentKey, owner).changes > 0
+  );
+}
+
+function updateLeaseHeartbeat(whereClause, keyParams, opts) {
+  const o = opts || {};
+  const now = typeof o.now === 'number' && Number.isFinite(o.now) ? o.now : Date.now();
+  const ttlMs = typeof o.ttlMs === 'number' && Number.isFinite(o.ttlMs) && o.ttlMs > 0 ? o.ttlMs : DEFAULT_LEASE_TTL_MS;
+  return (
+    db()
+      .prepare(`UPDATE spend_leases SET heartbeat_at = ?, expires_at = ? WHERE ${whereClause}`)
+      .run(now, now + ttlMs, ...keyParams).changes > 0
+  );
+}
+
+function heartbeatSpendLease(contentKey, owner, opts) {
+  if (!contentKey || !owner) return false;
+  return updateLeaseHeartbeat('content_key = ? AND owner = ?', [contentKey, owner], opts);
+}
+
+function heartbeatSpendLeaseByTask(taskId, opts) {
+  if (!taskId) return false;
+  return updateLeaseHeartbeat('task_id = ?', [taskId], opts);
+}
+
+function releaseSpendLease(contentKey, owner) {
+  if (!contentKey) return false;
+  if (owner) {
+    return db().prepare('DELETE FROM spend_leases WHERE content_key = ? AND owner = ?').run(contentKey, owner).changes > 0;
+  }
+  return db().prepare('DELETE FROM spend_leases WHERE content_key = ?').run(contentKey).changes > 0;
+}
+
+function releaseSpendLeaseByTask(taskId) {
+  if (!taskId) return false;
+  return db().prepare('DELETE FROM spend_leases WHERE task_id = ?').run(taskId).changes > 0;
+}
+
+function getSpendLease(contentKey, now) {
+  if (!contentKey) return null;
+  const at = typeof now === 'number' && Number.isFinite(now) ? now : Date.now();
+  const row = db().prepare('SELECT * FROM spend_leases WHERE content_key = ? AND expires_at > ?').get(contentKey, at);
+  return row || null;
+}
+
+function listSpendLeases(opts) {
+  const o = opts || {};
+  const at = typeof o.now === 'number' && Number.isFinite(o.now) ? o.now : Date.now();
+  if (o.includeExpired) {
+    return db().prepare('SELECT * FROM spend_leases ORDER BY acquired_at DESC').all();
+  }
+  return db().prepare('SELECT * FROM spend_leases WHERE expires_at > ? ORDER BY acquired_at DESC').all(at);
+}
+
+function purgeExpiredLeases(now) {
+  const at = typeof now === 'number' && Number.isFinite(now) ? now : Date.now();
+  return db().prepare('DELETE FROM spend_leases WHERE expires_at <= ?').run(at).changes;
 }
 
 function close() {
@@ -300,6 +499,8 @@ function close() {
 module.exports = {
   DB_PATH,
   HOME,
+  DEFAULT_LEASE_TTL_MS,
+  newLeaseOwner,
   createTask,
   getTask,
   childTasks,
@@ -316,5 +517,17 @@ module.exports = {
   billedAgentCounts,
   kindCounts,
   usageRows,
+  completedCostRows,
+  findCachedTask,
+  findInFlightTask,
+  acquireSpendLease,
+  attachLeaseTask,
+  heartbeatSpendLease,
+  heartbeatSpendLeaseByTask,
+  releaseSpendLease,
+  releaseSpendLeaseByTask,
+  getSpendLease,
+  listSpendLeases,
+  purgeExpiredLeases,
   close,
 };
