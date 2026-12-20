@@ -68,17 +68,66 @@ function hasNegation(text) {
   return NEGATION_RE.test(String(text || ''));
 }
 
+const HTML_ENTITIES = Object.freeze({
+  nbsp: ' ',
+  amp: '&',
+  lt: '<',
+  gt: '>',
+  quot: '"',
+  '#39': "'",
+});
+
+function isTagNameBoundary(ch) {
+  return !ch || ch === '>' || ch === '/' || ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r' || ch === '\f';
+}
+
+function skipRawTextElement(lower, start, tagName) {
+  const closeToken = `</${tagName}`;
+  let searchFrom = start + tagName.length + 1;
+  while (searchFrom < lower.length) {
+    const closeIdx = lower.indexOf(closeToken, searchFrom);
+    if (closeIdx === -1) return lower.length;
+    if (isTagNameBoundary(lower[closeIdx + closeToken.length])) {
+      const endGt = lower.indexOf('>', closeIdx + closeToken.length);
+      return endGt === -1 ? lower.length : endGt + 1;
+    }
+    searchFrom = closeIdx + closeToken.length;
+  }
+  return lower.length;
+}
+
 function stripHtml(raw) {
-  return String(raw || '')
-    .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, ' ')
-    .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, ' ')
-    .replace(/<[^>]+>/g, ' ')
-    .replace(/&nbsp;/gi, ' ')
-    .replace(/&amp;/gi, '&')
-    .replace(/&lt;/gi, '<')
-    .replace(/&gt;/gi, '>')
-    .replace(/&quot;/gi, '"')
-    .replace(/&#39;/gi, "'")
+  const s = String(raw || '');
+  const lower = s.toLowerCase();
+  const out = [];
+  let i = 0;
+
+  while (i < s.length) {
+    if (s[i] === '<') {
+      if (lower.startsWith('<script', i) && isTagNameBoundary(lower[i + 7])) {
+        i = skipRawTextElement(lower, i, 'script');
+        out.push(' ');
+        continue;
+      }
+      if (lower.startsWith('<style', i) && isTagNameBoundary(lower[i + 6])) {
+        i = skipRawTextElement(lower, i, 'style');
+        out.push(' ');
+        continue;
+      }
+      const closeGt = s.indexOf('>', i + 1);
+      i = closeGt === -1 ? s.length : closeGt + 1;
+      out.push(' ');
+      continue;
+    }
+    const nextLt = s.indexOf('<', i);
+    const end = nextLt === -1 ? s.length : nextLt;
+    out.push(s.slice(i, end));
+    i = end;
+  }
+
+  return out
+    .join('')
+    .replace(/&(nbsp|amp|lt|gt|quot|#39);/gi, (m, k) => HTML_ENTITIES[k.toLowerCase()] || m)
     .replace(/\s+/g, ' ')
     .trim();
 }

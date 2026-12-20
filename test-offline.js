@@ -5572,6 +5572,13 @@ async function submit(prompt, args, extra) {
     ok('empirical cost quantiles (p50/p75/p90/p95) verified in unit math, stats, and pre-flight dry-run/spend estimation');
 
     // ---- (5) verify DAG unit tests (injectable fetchImpl & modelRunner: pass, fail/conflict, and unreachable=inconclusive) ----
+    // Linear stripHtml: drops script/style blocks even with trailing whitespace in closing tag, and decodes entities in one pass
+    assert.strictEqual(
+      verifyMod.stripHtml('<p>Hello<script type="text/javascript">var x=1;</script > <STYLE>.a{}</STYLE\t>World &amp;lt;ok&amp;gt; &quot;hi&quot; &#39;yo&#39;</p>'),
+      'Hello World &lt;ok&gt; "hi" \'yo\'',
+      'stripHtml must handle closing-tag whitespace and avoid double-unescaping entities'
+    );
+
     const makeRes = (status, body, contentType = 'text/html') => ({
       ok: status >= 200 && status < 300,
       status,
