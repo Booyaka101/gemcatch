@@ -1,8 +1,42 @@
-# gemcatch
+<div align="center">
 
-[![CI](https://github.com/Booyaka101/gemcatch/actions/workflows/ci.yml/badge.svg)](https://github.com/Booyaka101/gemcatch/actions/workflows/ci.yml)
-[![npm](https://img.shields.io/npm/v/gemcatch.svg)](https://www.npmjs.com/package/gemcatch)
-[![license](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset=".github/assets/banner-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset=".github/assets/banner-light.svg">
+  <img alt="gemcatch: Fire-and-forget CLI for Gemini background jobs. Submit prompts, close your laptop, collect results later." src=".github/assets/banner-light.svg" width="100%">
+</picture>
+
+<br><br>
+
+<a href="#quick-start"><picture>
+  <source media="(prefers-color-scheme: dark)" srcset=".github/assets/btn-1-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset=".github/assets/btn-1-light.svg">
+  <img alt="Quick Start" src=".github/assets/btn-1-light.svg" height="34">
+</picture></a>&nbsp;&nbsp;<a href="https://www.npmjs.com/package/gemcatch"><picture>
+  <source media="(prefers-color-scheme: dark)" srcset=".github/assets/btn-2-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset=".github/assets/btn-2-light.svg">
+  <img alt="npm Package" src=".github/assets/btn-2-light.svg" height="34">
+</picture></a>&nbsp;&nbsp;<a href="https://github.com/Booyaka101/gemcatch/releases/tag/v0.13.0"><picture>
+  <source media="(prefers-color-scheme: dark)" srcset=".github/assets/btn-3-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset=".github/assets/btn-3-light.svg">
+  <img alt="Release v0.13.0" src=".github/assets/btn-3-light.svg" height="34">
+</picture></a>
+
+<br><br>
+
+[![CI](https://img.shields.io/github/actions/workflow/status/Booyaka101/gemcatch/ci.yml?branch=main&style=flat-square&label=CI&labelColor=181816&color=1f6f4a)](https://github.com/Booyaka101/gemcatch/actions/workflows/ci.yml)
+[![Guards](https://img.shields.io/github/actions/workflow/status/Booyaka101/gemcatch/guards.yml?branch=main&style=flat-square&label=guards&labelColor=181816&color=5c5a54)](https://github.com/Booyaka101/gemcatch/actions/workflows/guards.yml)
+[![npm](https://img.shields.io/npm/v/gemcatch?style=flat-square&label=npm&labelColor=181816&color=c24d2c)](https://www.npmjs.com/package/gemcatch)
+[![Node](https://img.shields.io/badge/node-%3E%3D22-5c5a54?style=flat-square&labelColor=181816)](package.json)
+[![License](https://img.shields.io/badge/license-MIT-5c5a54?style=flat-square&labelColor=181816)](LICENSE)
+
+<br>
+
+[Quick Start](#quick-start)&nbsp;&middot;&nbsp;[Pipeline](#pipeline)&nbsp;&middot;&nbsp;[Workflows](#workflows)&nbsp;&middot;&nbsp;[Telemetry](#telemetry)&nbsp;&middot;&nbsp;[Reference](#reference)&nbsp;&middot;&nbsp;[Development](#development)
+
+</div>
+
+<br>
 
 Fire-and-forget research tasks for the Gemini API. Submit a long-running prompt, get a task ID back in under a second, close your laptop, collect the answer later.
 
@@ -10,19 +44,23 @@ On [July 7, 2026](https://blog.google/innovation-and-ai/technology/developers-to
 
 > Holding an HTTP connection open for long-running tasks is fragile. Pass `background: true` to run interactions asynchronously on the server.
 
-That solves the server half. The client half is still on you: you get back an interaction ID and now you own it — polling it, remembering which prompt it belonged to, not losing it when your shell dies, noticing that the free tier throws it away after 24 hours. `gemcatch` is that half. It passes `background: true`, stores the interaction ID in local SQLite next to the prompt that created it, gives you a handful of commands to get results back, and runs a [daemon](#dont-lose-results-gemcatch-daemon) that collects them before the free tier drops them.
+That solves the server half. The client half is still on you: you get back an interaction ID and now you own it, polling it, remembering which prompt it belonged to, not losing it when your shell dies, noticing that the free tier throws it away after 24 hours. `gemcatch` is that half. It passes `background: true`, stores the interaction ID in local SQLite next to the prompt that created it, gives you a handful of commands to get results back, and runs a [daemon](#dont-lose-results-gemcatch-daemon) that collects them before the free tier drops them.
 
-```console
-$ gemcatch research "compare the 2026 EU AI Act timelines against the UK approach"
-Task 8f3a1c04 submitted. Run: gemcatch get 8f3a1c04 when ready.
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset=".github/assets/demo-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset=".github/assets/demo-light.svg">
+  <img alt="gemcatch terminal replay" src=".github/assets/demo-light.svg" width="100%">
+</picture>
 
-$ # ...close your laptop, come back later...
+<br>
 
-$ gemcatch get 8f3a1c04
-The EU AI Act's high-risk obligations phase in from August 2026, whereas...
-```
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset=".github/assets/divider-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset=".github/assets/divider-light.svg">
+  <img alt="" src=".github/assets/divider-light.svg" width="100%">
+</picture>
 
-## Setup
+## Quick Start
 
 Needs Node.js 22+ and a Gemini API key. **Getting a key needs no billing account and no card.** `gemini-4-hydrogen` (the default model, GA since November 2026) runs free within the [free tier's](https://ai.google.dev/gemini-api/docs/pricing) daily quota; past that, paid rates apply.
 
@@ -41,7 +79,7 @@ export GEMINI_API_KEY=your-key-here
 
 To make it permanent, add that line to your shell profile (`$PROFILE` on PowerShell, `~/.bashrc` or `~/.zshrc` on Unix). `GOOGLE_API_KEY` works too.
 
-## Run
+Run with `npx`:
 
 ```bash
 npx gemcatch research "your question"
@@ -56,14 +94,14 @@ gemcatch research "your question"
 
 From a clone: `npm install && node index.js research "your question"`.
 
-## Three examples
+### Three examples
 
 ```bash
-# 1. Submit — returns immediately with a task ID
+# 1. Submit - returns immediately with a task ID
 $ gemcatch research "summarize this week in AI"
 Task 8f3a1c04 submitted. Run: gemcatch get 8f3a1c04 when ready.
 
-# 2. Check on it — or `gemcatch list` to see everything
+# 2. Check on it - or `gemcatch list` to see everything
 $ gemcatch status 8f3a1c04
 Task 8f3a1c04: in_progress
 
@@ -74,7 +112,135 @@ $ gemcatch watch 8f3a1c04
 This week in AI: ...
 ```
 
-## Commands
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset=".github/assets/divider-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset=".github/assets/divider-light.svg">
+  <img alt="" src=".github/assets/divider-light.svg" width="100%">
+</picture>
+
+## Pipeline
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset=".github/assets/pipeline-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset=".github/assets/pipeline-light.svg">
+  <img alt="gemcatch architecture pipeline" src=".github/assets/pipeline-light.svg" width="100%">
+</picture>
+
+Tasks live in SQLite at `~/.gemcatch/tasks.db` (override with `GEMCATCH_HOME`):
+
+```sql
+CREATE TABLE tasks (id TEXT PRIMARY KEY, prompt TEXT, interaction_id TEXT,
+                    status TEXT DEFAULT 'pending', result TEXT, created_at INTEGER);
+-- plus model, system_instruction, tag, error, usage, updated_at, agent, citations,
+--      collaborative_planning, previous_interaction_id, kind, parent_id,
+--      tools_json, attachments_json, visualization, images_json, thinking_level,
+--      max_output_tokens, continuation_token, last_event_id, environment_id,
+--      agent_model, content_key, estimated_cost_usd
+-- spend_leases: content_key (UNIQUE), owner, task_id, acquired_at, heartbeat_at, expires_at
+```
+
+`research` calls `interactions.create({model, input, background: true})` via [`@google/genai`](https://www.npmjs.com/package/@google/genai) and keeps the returned `id`. The polling commands call `interactions.get(id)` and write the status back. Once a task completes, the text is cached in the `result` column; `gemcatch get` then answers from disk without touching the network. An older `tasks.db` upgrades in place; migrations are additive and never drop a row.
+
+> [!IMPORTANT]
+> **Free-tier results expire after 24 hours.** The [docs](https://ai.google.dev/gemini-api/docs/interactions-overview) note the system retains interactions for 1 day on the free tier (55 days paid). Once `gemcatch` has seen a task complete, the text is cached locally and survives that expiry, but a task nobody polls inside that window is gone server-side. That is what `gemcatch daemon` is for.
+
+### Task memoization, spend leases, and empirical cost quantiles
+
+Duplicate research submissions never double-spend by default:
+
+- **Content-addressed memoization**: `research` and `batch` compute a deterministic SHA-256 `content_key` over the normalized prompt, resolved model/agent, system instruction, generation options, canonicalized tools, attachment content hashes, and local `--seed` directory hashes. If an identical completed task exists in SQLite, `gemcatch` serves it at zero spend. Pass `--no-cache` to bypass completed cache hits.
+- **Atomic `UNIQUE` in-flight spend leases**: Before calling the API, `gemcatch` atomically acquires a row in `spend_leases` (`content_key TEXT NOT NULL UNIQUE`) inside an `IMMEDIATE` SQLite transaction. Concurrent duplicate jobs targeting the same content key see the active lease instead of double-spending (`research -w` attaches to the in-flight task, while non-watching calls return the lease status and task ID). Leases carry a TTL (`GEMCATCH_LEASE_TTL_MS`, default 30 minutes), refresh on poll heartbeats, and release automatically on completion, cancellation, or submission failure. Pass `--force` to bypass both cache and active leases.
+- **Empirical cost quantiles**: Completed runs persist `estimated_cost_usd` (or derive it from stored token usage), and `gemcatch stats` plus pre-flight `--dry-run` and agent spend confirmations report historical `p50`, `p75`, `p90`, and `p95` cost quantiles per model/agent.
+
+<a id="dont-lose-results-gemcatch-daemon"></a>
+### Don't lose results: `gemcatch daemon`
+
+Caching a result permanently is easy; *noticing* it is the hard part. If nothing polls a finished task within 24 hours, the answer is dropped server-side and no amount of local bookkeeping brings it back. `gemcatch daemon` is the something that looks:
+
+```console
+$ gemcatch daemon
+gemcatch daemon: polling every 300s. Store: ~/.gemcatch/tasks.db. Ctrl-C to stop.
+[10:54:02] 8f3a1c04: completed
+[11:31:20] c7b91e55: completed
+```
+
+It refreshes everything in flight on an interval, writes each result to SQLite the moment it lands, and stays quiet otherwise; only transitions and errors get a line. It's an ordinary foreground process: no forking, no pidfile. Leave it in a terminal, or hand it to whatever supervises long-running jobs on your machine (a systemd user unit, a launchd agent, Task Scheduler at log-on, `nohup`, `pm2`).
+
+**Nothing is lost if it dies.** Every poll is committed to SQLite synchronously, so killing the daemon (Ctrl-C, `kill -9`, a reboot) stops the polling and nothing else. Results it already collected are on disk, and restarting picks up where it left off.
+
+`--exit-when-idle` stops once nothing is in flight, which makes it the "collect this batch, then quit" one-liner:
+
+```bash
+$ for q in "topic A" "topic B" "topic C"; do gemcatch research "$q" -t batch1; done
+$ gemcatch daemon --exit-when-idle -i 30
+$ gemcatch list --tag batch1 --status completed
+```
+
+If a task's interaction has vanished server-side (the free tier dropped it after 24h, or it was deleted), polling it returns a 404. Rather than chase a task that can never resolve, `gemcatch` retires it locally to `incomplete`, so it leaves the in-flight set and `--exit-when-idle` still converges. `watch` and `batch -w` also give up after a bounded run of consecutive poll failures (`GEMCATCH_WATCH_MAX_FAILS`, default 10) instead of looping forever.
+
+### Rate limits and retries
+
+The free tier allows roughly 15 requests a minute, which a wide `gemcatch sync` or a busy daemon would otherwise blow straight through. Every outbound call is paced to `GEMCATCH_RPM` (default 15). Set it higher on a paid key, or `0` to disable pacing entirely.
+
+Pacing is **per process**: each `gemcatch` invocation keeps its own counter, so two running at once (a `daemon` in one terminal and a one-off `sync` in another) can together exceed the ceiling. If you need the limit to hold, run a single daemon and let it do the polling.
+
+Transient failures are retried with exponential backoff and full jitter, honouring `Retry-After` when the server sends it. A rate limit, a timeout or a 5xx gets `GEMCATCH_MAX_RETRIES` more attempts (default 4); a 4xx does not, because a bad key or a bad model id fails identically forever and retrying it only burns your quota.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset=".github/assets/divider-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset=".github/assets/divider-light.svg">
+  <img alt="" src=".github/assets/divider-light.svg" width="100%">
+</picture>
+
+## Workflows
+
+```mermaid
+flowchart LR
+  A["research / batch"] --> B["tasks.db + spend_leases"]
+  B --> C["daemon / watch (SSE)"]
+  C --> D["get / export / digest"]
+  C --> E["followup / continue / artifacts"]
+  D --> F["verify DAG"]
+```
+
+| Workflow | Entry command | Notes |
+| --- | --- | --- |
+| One-shot background task | `gemcatch research "<prompt>"` | Default model `gemini-4-hydrogen`; returns task ID immediately |
+| Scatter/gather batch | `gemcatch batch questions.txt` | Shares one `batch-xxxxxx` tag; collect with `export` or `digest` |
+| Deep Research + plan gate | `gemcatch research "..." --agent deep-research --plan` | Review, `refine`, and `approve` before paying for the full run |
+| Sandboxed coding agent | `gemcatch research "..." -a antigravity --seed ./app` | Runs in remote sandbox; download outputs via `gemcatch artifacts` |
+| Long Decode multi-hop | `gemcatch research "..." --max-output-tokens 262144` | Resumes paused hops via `gemcatch continue <id>` |
+| Claim & citation check | `gemcatch verify <id> --against <other>` | 4-stage DAG returning `pass`, `fail`, or `inconclusive` |
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset=".github/assets/divider-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset=".github/assets/divider-light.svg">
+  <img alt="" src=".github/assets/divider-light.svg" width="100%">
+</picture>
+
+## Telemetry
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset=".github/assets/metrics-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset=".github/assets/metrics-light.svg">
+  <img alt="gemcatch measured telemetry" src=".github/assets/metrics-light.svg" width="100%">
+</picture>
+
+- **21 CLI subcommands** across 7 published JS modules (`index.js`, `db.js`, `gemini.js`, `sources.js`, `status.js`, `tar.js`, `verify.js`).
+- **3 runtime dependencies**: `@google/genai`, `better-sqlite3`, and `commander`.
+- **Cross-platform CI matrix**: Node 22 and Node 24 on `ubuntu-latest`, `windows-latest`, and `macos-latest`, plus package-contents verification.
+- **Automated supply-chain guards**: `guards.yml` runs `runner-drift`, `pnpm11-ci-guard`, and `npm-script-lens` checks weekly and on every push.
+- **npm Trusted Publishing (OIDC)**: `release.yml` publishes tagged releases directly to npm with automatic provenance and no stored `NPM_TOKEN`.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset=".github/assets/divider-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset=".github/assets/divider-light.svg">
+  <img alt="" src=".github/assets/divider-light.svg" width="100%">
+</picture>
+
+## Reference
+
+<details><summary><strong>Commands (21 subcommands)</strong></summary>
 
 | Command | What it does |
 | --- | --- |
@@ -100,7 +266,13 @@ This week in AI: ...
 | `gemcatch prune` | Drops finished tasks older than `--days` (default 30). |
 | `gemcatch stats` | Where the store lives, task counts, Deep Research spend bands, token spend, and empirical cost quantiles. |
 
-Useful flags:
+IDs are the first 8 characters of a UUID. Any unique prefix works, so `gemcatch get 8f3a` is fine.
+
+Statuses come straight from the API: `queued`, `in_progress`, `requires_action`, `requires_continuation`, `completed`, `failed`, `cancelled`, `incomplete`, `budget_exceeded`. Plus `pending`, which is local: the row exists but the submit call hasn't returned yet.
+
+</details>
+
+<details><summary><strong>CLI flags reference</strong></summary>
 
 | Flag | On | Does |
 | --- | --- | --- |
@@ -160,11 +332,9 @@ Useful flags:
 | `--strict` | `verify` | Exit with code `2` when the overall verification verdict is `inconclusive`. |
 | `--raw` | `get` | Dump the raw interaction JSON. |
 
-IDs are the first 8 characters of a UUID. Any unique prefix works, so `gemcatch get 8f3a` is fine.
+</details>
 
-Statuses come straight from the API: `queued`, `in_progress`, `requires_action`, `requires_continuation`, `completed`, `failed`, `cancelled`, `incomplete`, `budget_exceeded`. Plus `pending`, which is local: the row exists but the submit call hasn't returned yet.
-
-## Recipes
+<details><summary><strong>Recipes</strong></summary>
 
 ```bash
 # Fire off a whole file of prompts in one command, then collect later.
@@ -200,13 +370,16 @@ $ id=$(gemcatch research "..." --json | jq -r .id)
 $ gemcatch watch "$id" --json | jq -r .result
 ```
 
-## Research agents
+</details>
 
-The [Gemini Deep Research agents](https://ai.google.dev/gemini-api/docs/deep-research) are reachable only through the Interactions API, and the docs are explicit: *"You must use background execution (set `background=true`) to run the agent asynchronously and poll for results or stream updates."* That is precisely the half of the job `gemcatch` already does — it always sets `background: true`, owns the polling, and its daemon collects results before the free tier drops interactions after **1 day** (paid tier: 55 days). A Deep Research run takes minutes and you were never going to sit there holding the connection; submit it, and let the daemon catch it.
+<a id="research-agents"></a>
+<details><summary><strong>Research agents, collaborative planning, and spend guards</strong></summary>
+
+The [Gemini Deep Research agents](https://ai.google.dev/gemini-api/docs/deep-research) are reachable only through the Interactions API, and the docs are explicit: *"You must use background execution (set `background=true`) to run the agent asynchronously and poll for results or stream updates."* That is precisely the half of the job `gemcatch` already does: it always sets `background: true`, owns the polling, and its daemon collects results before the free tier drops interactions after **1 day** (paid tier: 55 days). A Deep Research run takes minutes and you were never going to sit there holding the connection; submit it, and let the daemon catch it.
 
 ```console
 $ gemcatch research "map the EU AI Act high-risk obligations against the UK approach" --agent deep-research
-Agent deep-research-preview-04-2026 — estimated $1.00–$3.00 for this task (preview rates, subject to change).
+Agent deep-research-preview-04-2026 - estimated $1.00-$3.00 for this task (preview rates, subject to change).
 Submit? [y/N] y
 Task 8f3a1c04 submitted. Run: gemcatch get 8f3a1c04 when ready.
 ```
@@ -220,26 +393,28 @@ Task 8f3a1c04 submitted. Run: gemcatch get 8f3a1c04 when ready.
 | `antigravity` | `antigravity-preview-09-2026` |
 | anything else | passed through unchanged (future agent ids work without a gemcatch release; a bad id fails fast with the API's own 4xx) |
 
-An agent is sent **instead of** a model — the agent picks its own models — so `--model` and `--agent` together is an error, and nothing is submitted.
+An agent is sent **instead of** a model (the agent picks its own models), so `--model` and `--agent` together is an error, and nothing is submitted.
 
-**These agents cost real money, per task.** The docs put Deep Research at **$1.00–$3.00 per task** and Deep Research Max at **$3.00–$7.00 per task** — with their own hedge attached: *"These figures are estimates based on preview rates and are subject to change."* Because `gemcatch batch` fires a whole file at once, a 20-line file against `deep-research-max` is a **$60–$140 command**, so every agent submission shows its band and asks first. In a script (stdin not a TTY) you must pass `--yes`; `--dry-run` prints the full projected spend and submits nothing:
+> [!WARNING]
+> **These agents cost real money, per task.** The docs put Deep Research at **$1.00-$3.00 per task** and Deep Research Max at **$3.00-$7.00 per task**, with their own hedge attached: *"These figures are estimates based on preview rates and are subject to change."* Because `gemcatch batch` fires a whole file at once, a 20-line file against `deep-research-max` is a **$60-$140 command**, so every agent submission shows its band and asks first. In a script (stdin not a TTY) you must pass `--yes`; `--dry-run` prints the full projected spend and submits nothing:
 
 ```console
 $ gemcatch batch questions.txt --agent deep-research-max --dry-run
-20 prompts × deep-research-max-preview-04-2026 — estimated $60.00–$140.00 total. Nothing submitted (--dry-run).
+20 prompts x deep-research-max-preview-04-2026 - estimated $60.00-$140.00 total. Nothing submitted (--dry-run).
 ```
 
-The report lands like any other result — final answer only, none of the agent's interim plan — and its **citations** come with it. The docs tell you to review them to verify the sources, so `gemcatch get` prints them under the report as a `Sources:` list, `--json` carries them as an array, and they live in the store alongside the result.
+The report lands like any other result (final answer only, none of the agent's interim plan) and its **citations** come with it. The docs tell you to review them to verify the sources, so `gemcatch get` prints them under the report as a `Sources:` list, `--json` carries them as an array, and they live in the store alongside the result.
 
-An agent run can also come back `incomplete` — that is what a `max_total_tokens` budget cap produces when the run "safely pauses" — which `gemcatch` treats as terminal, exactly like the API does: the daemon retires it and moves on.
+An agent run can also come back `incomplete`, which is what a `max_total_tokens` budget cap produces when the run "safely pauses". `gemcatch` treats it as terminal, exactly like the API does: the daemon retires it and moves on.
 
-### See the plan before you pay for the run
+<a id="see-the-plan-before-you-pay-for-the-run"></a>
+#### See the plan before you pay for the run
 
 A cost band tells you what a run will cost. It tells you nothing about whether the agent understood the question. Add `--plan` and it doesn't start researching: with `agent_config.collaborative_planning: true`, *"the agent returns a research plan instead of a full report"*. You read it, push back on it, and approve it when it's right.
 
 ```console
 $ gemcatch research "map the EU AI Act high-risk obligations against the UK approach" --agent deep-research --plan -t euuk
-Agent deep-research-preview-04-2026 (planning turn) — estimated $1.00–$3.00 for this task (preview rates, subject to change; the docs price per task and do not price a planning turn separately).
+Agent deep-research-preview-04-2026 (planning turn) - estimated $1.00-$3.00 for this task (preview rates, subject to change; the docs price per task and do not price a planning turn separately).
 Submit? [y/N] y
 Plan task d014e21b submitted. Run: gemcatch get d014e21b when ready.
 
@@ -261,7 +436,7 @@ $ gemcatch refine d014e21b "cut the history, and add enforcement penalties on bo
 Plan task 2140e699 submitted (refines d014e21b). Run: gemcatch get 2140e699 when ready.
 
 $ gemcatch approve 2140e699
-Agent deep-research-preview-04-2026 — estimated $1.00–$3.00 for this task (preview rates, subject to change).
+Agent deep-research-preview-04-2026 - estimated $1.00-$3.00 for this task (preview rates, subject to change).
 Submit? [y/N] y
 Task 96e8209b submitted (approves plan 2140e699).
 ```
@@ -280,7 +455,7 @@ Tasks: 3
 Agent runs:
   deep-research-preview-04-2026      3
 Plan chains: 2 plan, 1 report
-Estimated spend: $3.00–$9.00 across 3 billed task(s) (preview rates, subject to change).
+Estimated spend: $3.00-$9.00 across 3 billed task(s) (preview rates, subject to change).
 ```
 
 That's the chain above: one plan, one refinement, one run, three tasks at the same band. It's the published bands applied to what you actually submitted, not a reading of your bill, and it errs toward telling you rather than flattering you:
@@ -316,7 +491,7 @@ A few things that will bite otherwise:
 The agent recipe, end to end:
 
 ```bash
-$ gemcatch batch questions.txt --agent deep-research --plan --yes   # a plan per prompt, N × band quoted
+$ gemcatch batch questions.txt --agent deep-research --plan --yes   # a plan per prompt, N x band quoted
 $ gemcatch daemon --exit-when-idle                                  # catch the plans
 $ gemcatch list --tag batch-1a2b3c                                  # read them, approve the good ones
 $ gemcatch approve 8f3a1c04 --yes
@@ -326,7 +501,11 @@ $ gemcatch export --tag batch-1a2b3c -o reports.md                  # every repo
 
 Drop `--plan` and the first two lines become the 0.4.0 one-shot flow, which still works exactly as it did.
 
-### Follow up on a completed report or task: `gemcatch followup`
+</details>
+
+<details><summary><strong>Follow-ups, Antigravity sandbox, seeding, artifacts, and Long Decode</strong></summary>
+
+#### Follow up on a completed report or task: `gemcatch followup`
 
 Once a Deep Research report (or any model task) finishes, you can ask follow-up questions against its `interaction_id` without repeating the prompt or re-running the research agent. Follow-ups run with a model, defaulting to the parent task's model or `gemini-4-hydrogen` for agent reports:
 
@@ -337,7 +516,7 @@ Task 3f9c210e submitted (follows up ab12cd34). Run: gemcatch get 3f9c210e when r
 
 You can override the model or reasoning depth (`gemcatch followup ab12cd34 "..." -m gemini-4-neon --thinking-level xhigh -w`), and follow-ups inherit the parent's tag, so `list --tag` and `export --tag` keep them with the report. A Deep Research follow-up is an ordinary model call, billed per token, so there is no spend prompt and `stats` doesn't price it at the agent's band. (Completed `--agent antigravity` tasks keep both `agent` and `environment` across follow-ups instead of dropping to a plain model.) A plan nobody approved has no report to ask about and is refused, and an interaction the free tier has already dropped gets the 1-day/55-day retention note instead of a bare 404.
 
-### Coding in a sandbox: `--agent antigravity` and `gemcatch artifacts`
+#### Coding in a sandbox: `--agent antigravity` and `gemcatch artifacts`
 
 The [Antigravity managed agent](https://ai.google.dev/gemini-api/docs/antigravity-agent) (`antigravity-preview-09-2026`) executes code, searches docs and the web, and reads or edits files inside a hosted sandbox environment. Unlike Deep Research per-task price bands, Antigravity is billed at the underlying model's token rates and does not bill sandbox compute during preview.
 
@@ -383,7 +562,7 @@ Live SSE streaming in `research -w` and `watch <id>` prints thought summaries an
 
 `gemcatch artifacts <id>` downloads from the Environment Files endpoint (`/v1beta/environments/{envId}/files`), saving single raw files (`--path results.json --out ./results.json`) or validating and unpacking `.tar` archives cleanly while rejecting symlinks, absolute paths, and `..` traversal entries.
 
-### Long outputs: `--max-output-tokens` and `gemcatch continue`
+#### Long outputs: `--max-output-tokens` and `gemcatch continue`
 
 By default, Gemini 4 models stop at 65,536 output tokens (thinking plus answer). Pass `--max-output-tokens` up to `1048576` for [Long Decode](https://ai.google.dev/gemini-api/docs/long-decode). Any limit above `65536` runs multiple 64K hops in the background (`queued` -> `in_progress` -> `completed`), and `gemcatch` joins every `model_output` step into one answer:
 
@@ -407,11 +586,14 @@ Task c10f8a21 submitted (continues 9a4b12f0).
 
 `continue` passes `previous_interaction_id` and `continuation_token` with the parent's model, system instruction, and generation settings, and prepends the earlier hops' partial output when the continuation finishes. `--max-output-tokens` applies to model runs only and is refused with `--agent`. You can also opt a running or paused task into automatic hop continuation with `gemcatch watch <id> --continue`. When exporting with `gemcatch export --format json`, continuation rows include a `continuation` rollup object (`root_id`, `hops`, `hop_ids`, and summed `usage` across all hops).
 
-## Research over your own data
+</details>
+
+<a id="research-over-your-own-data"></a>
+<details><summary><strong>Research over your own data (`--attach`, `--mcp`, `--file-search`, `--visualize`, `--no-web`)</strong></summary>
 
 `--attach` and its slicing flags (`--pages`, `--sheet`, `--cells`, `--clip`, `--fps`, `--layers`) work on model runs, and image/document attachments work on Deep Research (inline images also work on Antigravity; audio, video, and YouTube URLs require a Gemini model via `-m`). The source flags (`--mcp`, `--file-search`, `--no-web`) work on Deep Research and Antigravity (`--mcp-name` normalizes derived host names to lowercase `[a-z0-9_-]` on Antigravity), while `--visualize` and `--plan` are Deep Research features. On Antigravity, setting an `--env` automatically enables sandbox filesystem tools alongside built-in search and code execution.
 
-### Files, media, and slicing: `--attach`, `--pages`, `--sheet`, `--cells`, `--clip`, `--fps`, `--layers`
+#### Files, media, and slicing
 
 ```console
 $ gemcatch research "Summarize deck risks" --attach q4.pptx --pages 1-10 --thinking-level high
@@ -431,7 +613,7 @@ $ gemcatch research "Which region is growing fastest, and does the board pack ag
     --attach sales-2026.csv --attach q3-board-pack.pdf --attach whiteboard.png \
     --attach customer-contracts-2026.pdf --yes
 Attachments: sales-2026.csv (inline, 1 KB); q3-board-pack.pdf (inline, 1 KB); whiteboard.png (inline, 1 KB); customer-contracts-2026.pdf (upload, 40.0 MB)
-Agent deep-research-preview-04-2026 — estimated $1.00–$3.00 for this task (preview rates, subject to change).
+Agent deep-research-preview-04-2026 - estimated $1.00-$3.00 for this task (preview rates, subject to change).
 Uploading customer-contracts-2026.pdf (40.0 MB) to the Files API...
 Task 7cf00c5b submitted. Run: gemcatch get 7cf00c5b when ready.
 ```
@@ -446,7 +628,7 @@ In a `batch` with more than one prompt, every local file is uploaded, once, and 
 
 Files go with the first turn only. A `refine` or `approve` continues the same conversation, and the files are already in it.
 
-### MCP servers: `--mcp`
+#### MCP servers: `--mcp`
 
 ```console
 $ gemcatch research "Which accounts are at risk of churn this quarter?" --agent deep-research --plan --yes \
@@ -454,7 +636,7 @@ $ gemcatch research "Which accounts are at risk of churn this quarter?" --agent 
     --mcp-header 'Authorization: Bearer ${CRM_TOKEN}' \
     --mcp-allow search_accounts,get_account
 Tools: google_search; url_context; code_execution; MCP mcp.example-crm.com https://mcp.example-crm.com/mcp (Authorization: ***) [search_accounts, get_account]
-Agent deep-research-preview-04-2026 (planning turn) — estimated $1.00–$3.00 for this task (preview rates, subject to change; the docs price per task and do not price a planning turn separately).
+Agent deep-research-preview-04-2026 (planning turn) - estimated $1.00-$3.00 for this task (preview rates, subject to change; the docs price per task and do not price a planning turn separately).
 Plan task 5451f8b9 submitted. Run: gemcatch get 5451f8b9 when ready.
 ```
 
@@ -464,18 +646,18 @@ Header values, and any user, password, query string or fragment in an MCP URL, n
 
 Note the single quotes in the example. gemcatch reads `${CRM_TOKEN}` from the environment itself, each time a turn is sent, so `tasks.db` only ever holds the reference. A `refine` or `approve` needs the variable set too, and stops in one line naming it if it isn't. A value written out in full, or expanded by your shell, is stored as given, because a later turn has to send it again. On Linux and macOS gemcatch keeps `~/.gemcatch` readable by you alone.
 
-### File Search stores: `--file-search`
+#### File Search stores: `--file-search`
 
 ```console
 $ gemcatch research "What does our playbook say about discounting?" --agent deep-research \
     --file-search sales-playbooks --no-web --dry-run
 Tools: code_execution; File Search fileSearchStores/sales-playbooks
-Agent deep-research-preview-04-2026 — estimated $1.00–$3.00 for this task. Nothing submitted (--dry-run).
+Agent deep-research-preview-04-2026 - estimated $1.00-$3.00 for this task. Nothing submitted (--dry-run).
 ```
 
 Repeat it for more stores; they all go in one `file_search` tool. A bare name gets `fileSearchStores/` put in front of it. gemcatch doesn't create or fill stores, [the File Search docs](https://ai.google.dev/gemini-api/docs/file-search) cover that.
 
-### Charts: `--visualize`
+#### Charts: `--visualize`
 
 ```console
 $ gemcatch research "Which region is growing fastest, and does the board pack agree?" --agent deep-research \
@@ -489,7 +671,7 @@ Images:
 
 This sets `agent_config.visualization` to `auto`, next to `collaborative_planning` when you also pass `--plan`. The charts in the final report are written to the data directory's `images/` folder as `<task-id>-<n>.<ext>`, and listed under the report by `get`, `watch` and `digest`, and as `images` in `--json`. `export -o report.md` copies them next to the export and links them in the Markdown. `rm` and `prune` delete them with the task.
 
-### What the agent can reach: `--no-web`
+#### What the agent can reach: `--no-web`
 
 With no source flags gemcatch sends no `tools` field and the agent gets its defaults: Google Search, URL Context and Code Execution. The API reads an explicit list as the whole set, so once you add `--mcp` or `--file-search`, gemcatch lists those three back in alongside your sources. `--attach` alone sends no list at all, since a file isn't a tool.
 
@@ -497,30 +679,9 @@ With no source flags gemcatch sends no `tools` field and the agent gets its defa
 
 `refine` and `approve` send the plan's tools and visualization setting again, so every turn of a chain reaches the same sources. Once a task in the listing used any of this, `list` grows a SOURCES column (`mcp`, `store`, `no-web`, `2 files`, `charts`).
 
-## How it works
+</details>
 
-Tasks live in SQLite at `~/.gemcatch/tasks.db` (override with `GEMCATCH_HOME`):
-
-```sql
-CREATE TABLE tasks (id TEXT PRIMARY KEY, prompt TEXT, interaction_id TEXT,
-                    status TEXT DEFAULT 'pending', result TEXT, created_at INTEGER);
--- plus model, system_instruction, tag, error, usage, updated_at, agent, citations,
---      collaborative_planning, previous_interaction_id, kind, parent_id,
---      tools_json, attachments_json, visualization, images_json, thinking_level,
---      max_output_tokens, continuation_token, last_event_id, environment_id,
---      agent_model, content_key, estimated_cost_usd
--- spend_leases: content_key (UNIQUE), owner, task_id, acquired_at, heartbeat_at, expires_at
-```
-
-## Task memoization, spend leases, and empirical cost quantiles
-
-Duplicate research submissions never double-spend by default:
-
-- **Content-addressed memoization**: `research` and `batch` compute a deterministic SHA-256 `content_key` over the normalized prompt, resolved model/agent, system instruction, generation options, canonicalized tools, attachment content hashes, and local `--seed` directory hashes. If an identical completed task exists in SQLite, `gemcatch` serves it at zero spend. Pass `--no-cache` to bypass completed cache hits.
-- **Atomic `UNIQUE` in-flight spend leases**: Before calling the API, `gemcatch` atomically acquires a row in `spend_leases` (`content_key TEXT NOT NULL UNIQUE`) inside an `IMMEDIATE` SQLite transaction. Concurrent duplicate jobs targeting the same content key see the active lease instead of double-spending (`research -w` attaches to the in-flight task, while non-watching calls return the lease status and task ID). Leases carry a TTL (`GEMCATCH_LEASE_TTL_MS`, default 30 minutes), refresh on poll heartbeats, and release automatically on completion, cancellation, or submission failure. Pass `--force` to bypass both cache and active leases.
-- **Empirical cost quantiles**: Completed runs persist `estimated_cost_usd` (or derive it from stored token usage), and `gemcatch stats` plus pre-flight `--dry-run` and agent spend confirmations report historical `p50`, `p75`, `p90`, and `p95` cost quantiles per model/agent.
-
-## Cross-model and citation verification (`gemcatch verify`)
+<details><summary><strong>Cross-model and citation verification (`gemcatch verify`)</strong></summary>
 
 `gemcatch verify <id>` checks a completed task's claims and citations through a four-stage DAG:
 
@@ -542,46 +703,9 @@ gemcatch verify 8f3a1c04 --against c7b91e55 --json
 gemcatch verify 8f3a1c04 --models gemini-4-neon --strict
 ```
 
-`research` calls `interactions.create({model, input, background: true})` via [`@google/genai`](https://www.npmjs.com/package/@google/genai) and keeps the returned `id`. The polling commands call `interactions.get(id)` and write the status back. Once a task completes, the text is cached in the `result` column — `gemcatch get` then answers from disk without touching the network.
+</details>
 
-An older `tasks.db` upgrades in place; migrations are additive and never drop a row.
-
-**Free-tier results expire after 24 hours.** The [docs](https://ai.google.dev/gemini-api/docs/interactions-overview) note the system retains interactions for 1 day on the free tier (55 days paid). Once `gemcatch` has seen a task complete, the text is cached locally and survives that expiry — but a task nobody polls inside that window is gone server-side. That is what `gemcatch daemon` is for.
-
-## Don't lose results: `gemcatch daemon`
-
-Caching a result permanently is easy; *noticing* it is the hard part. If nothing polls a finished task within 24 hours, the answer is dropped server-side and no amount of local bookkeeping brings it back. `gemcatch daemon` is the something that looks:
-
-```console
-$ gemcatch daemon
-gemcatch daemon: polling every 300s. Store: ~/.gemcatch/tasks.db. Ctrl-C to stop.
-[10:54:02] 8f3a1c04: completed
-[11:31:20] c7b91e55: completed
-```
-
-It refreshes everything in flight on an interval, writes each result to SQLite the moment it lands, and stays quiet otherwise — only transitions and errors get a line. It's an ordinary foreground process: no forking, no pidfile. Leave it in a terminal, or hand it to whatever supervises long-running jobs on your machine (a systemd user unit, a launchd agent, Task Scheduler at log-on, `nohup`, `pm2`).
-
-**Nothing is lost if it dies.** Every poll is committed to SQLite synchronously, so killing the daemon — Ctrl-C, `kill -9`, a reboot — stops the polling and nothing else. Results it already collected are on disk, and restarting picks up where it left off.
-
-`--exit-when-idle` stops once nothing is in flight, which makes it the "collect this batch, then quit" one-liner:
-
-```bash
-$ for q in "topic A" "topic B" "topic C"; do gemcatch research "$q" -t batch1; done
-$ gemcatch daemon --exit-when-idle -i 30
-$ gemcatch list --tag batch1 --status completed
-```
-
-If a task's interaction has vanished server-side — the free tier dropped it after 24h, or it was deleted — polling it returns a 404. Rather than chase a task that can never resolve, `gemcatch` retires it locally to `incomplete`, so it leaves the in-flight set and `--exit-when-idle` still converges. `watch` and `batch -w` also give up after a bounded run of consecutive poll failures (`GEMCATCH_WATCH_MAX_FAILS`, default 10) instead of looping forever.
-
-## Rate limits and retries
-
-The free tier allows roughly 15 requests a minute, which a wide `gemcatch sync` or a busy daemon would otherwise blow straight through. Every outbound call is paced to `GEMCATCH_RPM` (default 15) — set it higher on a paid key, or `0` to disable pacing entirely.
-
-Pacing is **per process**: each `gemcatch` invocation keeps its own counter, so two running at once (a `daemon` in one terminal and a one-off `sync` in another) can together exceed the ceiling. If you need the limit to hold, run a single daemon and let it do the polling.
-
-Transient failures are retried with exponential backoff and full jitter, honouring `Retry-After` when the server sends it. A rate limit, a timeout or a 5xx gets `GEMCATCH_MAX_RETRIES` more attempts (default 4); a 4xx does not, because a bad key or a bad model id fails identically forever and retrying it only burns your quota.
-
-## Environment variables
+<details><summary><strong>Environment variables (16 variables)</strong></summary>
 
 | Variable | Purpose |
 | --- | --- |
@@ -601,6 +725,14 @@ Transient failures are retried with exponential backoff and full jitter, honouri
 | `GEMCATCH_BASE_URL` | Override the API endpoint (proxy/gateway/testing). |
 | `GEMCATCH_FORCE_REST` | `1` bypasses the SDK and uses raw `fetch`. |
 | `NO_COLOR` | Disable colour output. |
+
+</details>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset=".github/assets/divider-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset=".github/assets/divider-light.svg">
+  <img alt="" src=".github/assets/divider-light.svg" width="100%">
+</picture>
 
 ## Development
 
@@ -625,7 +757,7 @@ Supported `--suite` values: `all`, `seed`, `stream`, `model`, `long-decode`, and
 
 ## Contributing
 
-Issues and PRs welcome — see [CONTRIBUTING.md](CONTRIBUTING.md) and the [Code of Conduct](CODE_OF_CONDUCT.md). Security reports go through [private disclosure](SECURITY.md), not public issues.
+Issues and PRs welcome. See [CONTRIBUTING.md](CONTRIBUTING.md) and the [Code of Conduct](CODE_OF_CONDUCT.md). Security reports go through [private disclosure](SECURITY.md), not public issues.
 
 ## License
 

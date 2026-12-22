@@ -1,0 +1,68 @@
+{
+  "title": "gemcatch",
+  "repo_slug": "gemcatch",
+  "category": "CLI / RESEARCH DAEMON",
+  "meta_right": "v0.13.0 · NODE 22+ · MIT",
+  "tagline": "Fire-and-forget CLI for Gemini background jobs. Submit prompts, close your laptop, collect results later.",
+  "schematic": "radar",
+  "status": "ok",
+  "metrics": [
+    ["COMMANDS", "21 CLI Subcommands"],
+    ["STORAGE", "Local SQLite + Leases"],
+    ["RUNTIME", "Node.js 22+ · 3 Deps"],
+    ["LICENSE", "MIT · npm Trusted"]
+  ],
+  "buttons": [
+    {"label": "QUICK START", "primary": true},
+    {"label": "NPM PACKAGE"},
+    {"label": "RELEASE v0.13.0"}
+  ],
+  "pipeline": [
+    {
+      "title": "Submit",
+      "lines": ["background: true", "SHA-256 content_key"]
+    },
+    {
+      "title": "Lease & Store",
+      "lines": ["SQLite tasks.db", "UNIQUE spend_leases"]
+    },
+    {
+      "title": "Poll / Stream",
+      "lines": ["daemon + SSE resume", "15 RPM backoff pace"],
+      "accent": true
+    },
+    {
+      "title": "Collect",
+      "lines": ["cache before 24h TTL", "artifacts & images"]
+    },
+    {
+      "title": "Verify & Export",
+      "lines": ["4-stage verify DAG", "md / json / digest"]
+    }
+  ],
+  "telemetry_chart": {
+    "subtitle": "V0.13.0 / REPO & API LIMITS",
+    "rows": [
+      {"label": "CLI Surface", "pct": 0.84, "value": "21 subcommands", "tone": "accent"},
+      {"label": "Runtime Deps", "pct": 0.18, "value": "3 npm packages", "tone": "forest"},
+      {"label": "CI Matrix", "pct": 0.9, "value": "Node 22/24 x 3 OSes", "tone": "forest"},
+      {"label": "Free-Tier Window", "pct": 0.24, "value": "24h (daemon caches)", "tone": "neutral"}
+    ]
+  },
+  "demo": {
+    "title": "gemcatch · bash",
+    "lines": [
+      {"kind": "cmd", "text": "gemcatch research \"compare 2026 EU AI Act vs UK approach\""},
+      {"kind": "ok", "text": "Task 8f3a1c04 submitted. Run: gemcatch get 8f3a1c04 when ready."},
+      {"kind": "dim", "text": "# ...close your laptop, let daemon poll before 24h expiry..."},
+      {"kind": "cmd", "text": "gemcatch daemon --exit-when-idle -i 30"},
+      {"kind": "out", "text": "[10:54:02] 8f3a1c04: completed"},
+      {"kind": "cmd", "text": "gemcatch get 8f3a1c04"},
+      {"kind": "accent", "text": "The EU AI Act's high-risk obligations phase in from August 2026, whereas..."}
+    ]
+  },
+  "telemetry": {
+    "github_release": true,
+    "npm": "gemcatch"
+  }
+}
