@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.15.0] - 2026-12-28
+
+### Added
+
+- **Zero-dependency Gemini Webhooks verifier and envelope parser (`webhooks.js`, `package.json`).**
+  - Added `webhooks.js` (published in `package.json` `files`, zero new runtime dependencies using Node 22 built-in `node:http` and `node:crypto`).
+  - Implemented `verifyStaticWebhook(rawBody, headers, secret, opts)` for Standard Webhooks HMAC-SHA256 verification (`webhook-id`, `webhook-timestamp`, `webhook-signature` `v1,<b64>`, 300s replay window, `whsec_` base64 decoding, multi-signature rotation, and length-safe `crypto.timingSafeEqual`).
+  - Implemented `verifyDynamicWebhook(rawBody, headers, opts)` supporting RS256 JWT signatures (`alg === 'RS256'`, `exp`/`nbf`/`aud`/`body_sha256` validation, cached JWKS lookup against `GEMCATCH_JWKS_URL` or `https://generativelanguage.googleapis.com/.well-known/jwks.json` with single-refetch on unknown `kid`, `crypto.createPublicKey({ key: jwk, format: 'jwk' })`, and `crypto.verify('RSA-SHA256', ...)`) as well as Ed25519 `v1a` asymmetric signatures.
+  - Implemented `parseWebhookEnvelope(rawBody)` for `interaction.completed`, `interaction.failed`, `interaction.cancelled`, and `interaction.requires_action` events, upfront webhook URL validation (`https://` required; `http://127.0.0.1` and `http://localhost` allowed with a local dev/testing warning), and credential/`whsec_` redaction via `sources.redactText`.
+- **Per-request `webhook_config` and static `/v1beta/webhooks` API (`gemini.js`, `db.js`).**
+  - Extended `buildCreateBody()` to attach `webhook_config: { uris, user_metadata }` on both model and agent runs while keeping webhook routing URIs out of `computeContentKey()` so memoized research results stay reusable across callback endpoints and redacting webhook URLs and `whsec_` secrets in `redactError()`.
+  - Added `sdkWebhooks()` and shared `callWebhook()` wrappers (all routed through `call()` for pacing and transient retries) for `createWebhook`, `listWebhooks`, `getWebhook`, `updateWebhook`, `deleteWebhook`, and `rotateWebhookSecret` (`POST`, `GET`, `PATCH`, `DELETE`, `POST /{id}:rotateSigningSecret`).
+  - Added `idx_tasks_interaction_id` index in `db.js` `migrate()` and exported `getTaskByInteractionId(interactionId)` for O(1) push lookups.
+- **CLI webhook flags, `gemcatch webhooks` CRUD, and push-driven `daemon --listen` (`index.js`, `test-offline.js`, `README.md`).**
+  - Added repeatable `--webhook <url>` and `--webhook-meta <key=value>` to `research` and `batch` with masked `--dry-run` previews.
+  - Added `gemcatch webhooks <create|list|get|update|delete|rotate-secret>` with default `interaction.*` event subscriptions and one-time signing secret warnings.
+  - Extended `gemcatch daemon` with `--listen <host:port>` (defaults host to `127.0.0.1`), `--webhook-path` (default `/gemini-webhook`), `--webhook-secret` / `GEMCATCH_WEBHOOK_SECRET`, and `--webhook-audience` / `GEMCATCH_WEBHOOK_AUDIENCE`: enforces a 256 KiB body cap, fails closed (HTTP 400/401) on unsigned or unverified requests, ACKs HTTP 200 `{"status":"received"}` immediately, runs per-task deduplicated async `refresh(task)` emitting `source: "webhook"`, ignores unknown `interaction_id` and non-interaction events cleanly, keeps periodic `syncPass()` polling as fallback, and closes the HTTP listener cleanly on `SIGINT`/`SIGTERM`.
+
 ## [0.14.0] - 2026-12-28
 
 ### Changed
