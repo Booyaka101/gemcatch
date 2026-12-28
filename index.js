@@ -2,6 +2,7 @@
 'use strict';
 
 const fs = require('fs');
+const http = require('http');
 const path = require('path');
 const { pathToFileURL } = require('url');
 const crypto = require('crypto');
@@ -11,6 +12,7 @@ const gemini = require('./gemini');
 const sources = require('./sources');
 const tar = require('./tar');
 const verifyMod = require('./verify');
+const webhooksMod = require('./webhooks');
 const { TERMINAL, RESUMABLE, ACTIVE, PENDING, isDone, isSuccess, isResumable } = require('./status');
 
 const DEFAULT_POLL_MS = Number(process.env.GEMCATCH_POLL_MS) || 10000;
@@ -242,7 +244,13 @@ function dryRunSpend(agentId, count, planning, src, extra) {
   const e = extra || {};
   const empLine = empiricalCostLine(e.empirical, count);
   const line = `${spendLine(agentId, count, planning, e)}${spendNote(planning, false)}. Nothing submitted (--dry-run).`;
-  return [...sources.describe(src), ...describeSeed(e.seed), ...(empLine ? [empLine] : []), line].join('\n');
+  return [
+    ...sources.describe(src),
+    ...describeSeed(e.seed),
+    ...webhooksMod.describeWebhook(e.webhook),
+    ...(empLine ? [empLine] : []),
+    line,
+  ].join('\n');
 }
 
 function empiricalCostForTarget(target) {
@@ -399,6 +407,7 @@ async function confirmSpend(agentId, count, opts, planning, src, extra) {
   const e = extra || {};
   for (const line of sources.describe(src)) console.error(line);
   for (const line of describeSeed(e.seed)) console.error(line);
+  for (const line of webhooksMod.describeWebhook(e.webhook)) console.error(line);
   const empLine = empiricalCostLine(e.empirical, count);
   if (empLine) console.error(empLine);
   console.error(`${spendLine(agentId, count, planning, e)}${spendNote(planning, true)}.`);
@@ -687,6 +696,14 @@ function addSourceOptions(cmd) {
     .option('--file-search <store>', 'let the agent search this File Search store (repeatable)', collect)
     .option('--no-web', 'drop Google Search and URL Context; needs --mcp, --file-search or --attach')
     .option('--visualize', 'let the agent draw charts; they are saved as image files');
+}
+
+function addWebhookOptions(cmd) {
+  const collect = (v, list) => (list || []).concat(v);
+  return cmd
+    .optionsGroup('Webhooks (models and agents):')
+    .option('--webhook <url>', 'push completion notifications to this callback URL (repeatable; https:// or localhost)', collect)
+    .option('--webhook-meta <key=value>', 'attach user_metadata key=value to --webhook deliveries (repeatable)', collect);
 }
 
 function addModelConfigOptions(cmd) {
@@ -1328,7 +1345,8 @@ const research = program
 addAgentExecOptions(research);
 addWatchStreamOptions(research);
 addModelConfigOptions(research);
-addSourceOptions(research)
+addSourceOptions(research);
+addWebhookOptions(research)
   .description('submit a background task and exit immediately')
   .action(async (promptArg, opts, cmd) => {
     let id;
@@ -1339,7 +1357,8 @@ addSourceOptions(research)
       const seed = resolveSeed(opts.seed, opts.seedPath, envArg, seedOptsFromCmd(opts, cmd));
       const cfg = resolveModelConfig(opts, agent ? null : opts.model, agent);
       const src = await sources.resolve(opts, agent);
-      for (const w of src.warnings) console.error(`Note: ${w}`);
+      const wh = webhooksMod.resolveWebhookOptions(opts);
+      for (const w of src.warnings.concat(wh.warnings)) console.error(`Note: ${w}`);
       const prompt = await resolvePrompt(promptArg, opts);
       // undefined, not false: an ordinary run must keep sending no agent_config
       // at all, exactly as it did before collaborative planning existed.
@@ -1384,14 +1403,16 @@ addSourceOptions(research)
               : {}),
             ...(empirical ? { empirical_cost_quantiles: empirical } : {}),
             ...sources.preview(src),
+            ...webhooksMod.previewWebhook(wh),
           },
           () => {
             if (agent) {
               console.log(
-                dryRunSpend(agent, 1, opts.plan, src, { agentModel: opts.agentModel, env: envArg, seed, empirical })
+                dryRunSpend(agent, 1, opts.plan, src, { agentModel: opts.agentModel, env: envArg, seed, empirical, webhook: wh })
               );
             } else {
               for (const line of sources.describe(src)) console.log(line);
+              for (const line of webhooksMod.describeWebhook(wh)) console.log(line);
               const empLine = empiricalCostLine(empirical, 1);
               if (empLine) console.log(empLine);
               const label = modelConfigLabel(cfg.thinkingLevel, cfg.maxOutputTokens, cfg.serviceTier);
@@ -1426,6 +1447,7 @@ addSourceOptions(research)
           env: envArg,
           seed,
           empirical,
+          webhook: wh,
         });
       }
 
@@ -1483,6 +1505,7 @@ addSourceOptions(research)
         thinkingLevel: cfg.thinkingLevel,
         maxOutputTokens: cfg.maxOutputTokens,
         serviceTier: cfg.serviceTier,
+        ...(wh.webhookConfig ? { webhookConfig: wh.webhookConfig } : {}),
         ...sourceArgs(src, attached.items),
       };
       if (opts.watch) {
@@ -1614,7 +1637,8 @@ const batch = program
   .option('--json', 'machine-readable output');
 addAgentExecOptions(batch);
 addModelConfigOptions(batch);
-addSourceOptions(batch)
+addSourceOptions(batch);
+addWebhookOptions(batch)
   .description('submit many background tasks from a file, tagged as one batch')
   .action(async (file, opts, cmd) => {
     try {
@@ -1623,7 +1647,8 @@ addSourceOptions(batch)
       const seed = resolveSeed(opts.seed, opts.seedPath, envArg, seedOptsFromCmd(opts, cmd));
       const cfg = resolveModelConfig(opts, agent ? null : opts.model, agent);
       const src = await sources.resolve(opts, agent);
-      for (const w of src.warnings) console.error(`Note: ${w}`);
+      const wh = webhooksMod.resolveWebhookOptions(opts);
+      for (const w of src.warnings.concat(wh.warnings)) console.error(`Note: ${w}`);
       const text = file === '-' ? await readStdin() : fs.readFileSync(file, 'utf8');
       const { prompts, skipped } = parsePrompts(text, opts.separator);
       if (!prompts.length) throw new Error(`no prompts found in ${file === '-' ? 'stdin' : file}`);
@@ -1674,6 +1699,7 @@ addSourceOptions(batch)
           prompts,
           ...(empirical ? { empirical_cost_quantiles: empirical } : {}),
           ...sources.preview(src),
+          ...webhooksMod.previewWebhook(wh),
         };
         emit(opts.json, payload, () => {
           if (agent) {
@@ -1684,10 +1710,12 @@ addSourceOptions(batch)
                 env: envArg,
                 seed,
                 empirical,
+                webhook: wh,
               })
             );
           } else {
             for (const line of sources.describe(src)) console.log(line);
+            for (const line of webhooksMod.describeWebhook(wh)) console.log(line);
             const empLine = empiricalCostLine(empirical, prompts.length);
             if (empLine) console.log(empLine);
             const label = modelConfigLabel(cfg.thinkingLevel, cfg.maxOutputTokens, cfg.serviceTier);
@@ -1753,6 +1781,7 @@ addSourceOptions(batch)
           env: envArg,
           seed,
           empirical,
+          webhook: wh,
         });
       }
       let seedArchive = null;
@@ -1820,6 +1849,7 @@ addSourceOptions(batch)
             thinkingLevel: cfg.thinkingLevel,
             maxOutputTokens: cfg.maxOutputTokens,
             serviceTier: cfg.serviceTier,
+            ...(wh.webhookConfig ? { webhookConfig: wh.webhookConfig } : {}),
             ...sourceArgs(src, attached.items),
           });
           if (!r.environmentId && dbEnvId(promptEnv)) r.environmentId = dbEnvId(promptEnv);
@@ -2645,8 +2675,10 @@ program
 // One refresh pass over everything in flight. Never throws: a task that fails
 // to poll reports its error and keeps its old status, and the rest carry on.
 // Shared by `sync` (one pass) and `daemon` (a pass every interval).
-async function syncPass() {
-  return mapLimit(store.activeTasks(), 4, async (t) => {
+async function syncPass(opts) {
+  const skip = opts && opts.skipIds;
+  const list = skip && skip.size ? store.activeTasks().filter((t) => !skip.has(t.id)) : store.activeTasks();
+  return mapLimit(list, 4, async (t) => {
     try {
       const r = await refresh(t);
       return {
@@ -2681,21 +2713,346 @@ program
     });
   });
 
+// --- webhooks -------------------------------------------------------------
+
+const WEBHOOK_SECRET_NOTE =
+  'Save this signing secret now; the API only returns it once. ' +
+  'Pass it to `gemcatch daemon --listen <host:port> --webhook-secret <secret>` or set GEMCATCH_WEBHOOK_SECRET.';
+
+function warnWebhookSecretOnce(res) {
+  if (!res || typeof res !== 'object') return;
+  if (res.new_signing_secret || res.secret) {
+    console.error(`Note: ${WEBHOOK_SECRET_NOTE}`);
+  }
+}
+
+function printWebhookDetails(wh) {
+  const masked = webhooksMod.maskWebhookResource(wh || {});
+  console.log(`ID:      ${masked.id || '(unknown)'}`);
+  if (masked.name) console.log(`Name:    ${masked.name}`);
+  if (masked.uri) console.log(`URI:     ${masked.uri}`);
+  if (masked.state) console.log(`State:   ${masked.state}`);
+  if (Array.isArray(masked.subscribed_events)) {
+    console.log(`Events:  ${masked.subscribed_events.join(', ')}`);
+  }
+  if (masked.create_time) console.log(`Created: ${masked.create_time}`);
+  if (masked.new_signing_secret) console.log(`Secret:  ${masked.new_signing_secret}`);
+  if (Array.isArray(masked.signing_secrets) && masked.signing_secrets.length) {
+    const shown = masked.signing_secrets
+      .map((s) => `${s.truncated_secret || '***'}${s.expire_time ? ` (expires ${s.expire_time})` : ''}`)
+      .join(', ');
+    console.log(`Keys:    ${shown}`);
+  }
+}
+
+const webhooksCmd = program.command('webhooks').description('manage static Gemini API project webhooks');
+
+webhooksCmd
+  .command('create')
+  .argument('<uri>', 'callback URL to receive Gemini webhook POSTs (https://, or localhost for dev/testing)')
+  .option('--name <name>', 'optional display name for this webhook')
+  .option(
+    '--events <csv>',
+    'comma-separated events to subscribe to',
+    webhooksMod.DEFAULT_WEBHOOK_EVENTS.join(',')
+  )
+  .option('--json', 'machine-readable output')
+  .description('register a static project webhook')
+  .action(async (uri, opts) => {
+    try {
+      const checked = webhooksMod.validateWebhookUrl(uri, 'webhooks create');
+      for (const w of checked.warnings) console.error(`Note: ${w}`);
+      const events = webhooksMod.parseWebhookEvents(opts.events);
+      const res = await gemini.createWebhook({
+        uri: checked.url,
+        name: opts.name,
+        subscribed_events: events,
+      });
+      const masked = webhooksMod.maskWebhookResource(res);
+      warnWebhookSecretOnce(masked);
+      emit(opts.json, masked, () => printWebhookDetails(masked));
+    } catch (err) {
+      die(err);
+    }
+  });
+
+webhooksCmd
+  .command('list')
+  .option('--page-size <n>', 'maximum webhooks to return (1..1000)')
+  .option('--page-token <token>', 'pagination token from a previous list call')
+  .option('--json', 'machine-readable output')
+  .description('list registered project webhooks')
+  .action(async (opts) => {
+    try {
+      let pageSize;
+      if (opts.pageSize !== undefined) {
+        if (!/^\d+$/.test(String(opts.pageSize).trim())) {
+          throw new Error(`--page-size must be a positive integer (got '${opts.pageSize}')`);
+        }
+        pageSize = Number(opts.pageSize);
+        if (!Number.isSafeInteger(pageSize) || pageSize < 1 || pageSize > 1000) {
+          throw new Error(`--page-size must be between 1 and 1000 (got '${opts.pageSize}')`);
+        }
+      }
+      const res = await gemini.listWebhooks({ page_size: pageSize, page_token: opts.pageToken });
+      const items = ((res && res.webhooks) || []).map(webhooksMod.maskWebhookResource);
+      const payload = {
+        webhooks: items,
+        ...(res && res.next_page_token ? { next_page_token: res.next_page_token } : {}),
+      };
+      emit(opts.json, payload, () => {
+        if (!items.length) {
+          console.log('No webhooks registered.');
+          return;
+        }
+        const idW = Math.max(4, ...items.map((w) => String(w.id || '').length));
+        const stW = Math.max(7, ...items.map((w) => String(w.state || '').length));
+        const nameW = Math.max(4, ...items.map((w) => String(w.name || '-').length));
+        console.log(`${'ID'.padEnd(idW)}  ${'STATE'.padEnd(stW)}  ${'NAME'.padEnd(nameW)}  URI`);
+        for (const w of items) {
+          console.log(
+            `${String(w.id || '').padEnd(idW)}  ${String(w.state || '').padEnd(stW)}  ${String(w.name || '-').padEnd(nameW)}  ${w.uri || ''}`
+          );
+        }
+        if (payload.next_page_token) {
+          console.log(dim(`\nNext page token: ${payload.next_page_token}`));
+        }
+      });
+    } catch (err) {
+      die(err);
+    }
+  });
+
+webhooksCmd
+  .command('get')
+  .argument('<id>', 'webhook ID')
+  .option('--json', 'machine-readable output')
+  .description('inspect one static project webhook')
+  .action(async (id, opts) => {
+    try {
+      const res = await gemini.getWebhook(id);
+      const masked = webhooksMod.maskWebhookResource(res);
+      emit(opts.json, masked, () => printWebhookDetails(masked));
+    } catch (err) {
+      die(err);
+    }
+  });
+
+webhooksCmd
+  .command('update')
+  .argument('<id>', 'webhook ID')
+  .option('--uri <uri>', 'new callback URL')
+  .option('--name <name>', 'new display name')
+  .option('--events <csv>', 'new comma-separated subscribed events')
+  .option('--state <state>', 'webhook state (enabled or disabled)')
+  .option('--json', 'machine-readable output')
+  .description('update a static project webhook')
+  .action(async (id, opts) => {
+    try {
+      const patch = {};
+      if (opts.uri !== undefined) {
+        const checked = webhooksMod.validateWebhookUrl(opts.uri, '--uri');
+        for (const w of checked.warnings) console.error(`Note: ${w}`);
+        patch.uri = checked.url;
+      }
+      if (opts.name !== undefined) patch.name = opts.name;
+      if (opts.events !== undefined) patch.subscribed_events = webhooksMod.parseWebhookEvents(opts.events);
+      if (opts.state !== undefined) {
+        if (!['enabled', 'disabled'].includes(opts.state)) {
+          throw new Error(`--state must be 'enabled' or 'disabled' (got '${opts.state}')`);
+        }
+        patch.state = opts.state;
+      }
+      if (!Object.keys(patch).length) {
+        throw new Error('provide at least one field to update (--uri, --name, --events, or --state)');
+      }
+      const res = await gemini.updateWebhook(id, patch);
+      const masked = webhooksMod.maskWebhookResource(res);
+      emit(opts.json, masked, () => printWebhookDetails(masked));
+    } catch (err) {
+      die(err);
+    }
+  });
+
+webhooksCmd
+  .command('delete')
+  .argument('<id>', 'webhook ID')
+  .option('--json', 'machine-readable output')
+  .description('delete a static project webhook')
+  .action(async (id, opts) => {
+    try {
+      const res = await gemini.deleteWebhook(id);
+      emit(opts.json, res, () => console.log(`Deleted webhook ${res.id}.`));
+    } catch (err) {
+      die(err);
+    }
+  });
+
+webhooksCmd
+  .command('rotate-secret')
+  .argument('<id>', 'webhook ID')
+  .option(
+    '--revocation <mode>',
+    'previous secret revocation behavior (revoke_previous_secrets_after_h24 | revoke_previous_secrets_immediately)'
+  )
+  .option('--json', 'machine-readable output')
+  .description('rotate a static project webhook signing secret')
+  .action(async (id, opts) => {
+    try {
+      const revocationBehavior = webhooksMod.normalizeRevocationMode(opts.revocation);
+      const res = await gemini.rotateWebhookSecret(id, { revocationBehavior });
+      const payload = res && typeof res === 'object' ? { ...res } : {};
+      warnWebhookSecretOnce(payload);
+      emit(opts.json, payload, () => {
+        const secret = payload.secret || payload.new_signing_secret || '(none returned)';
+        console.log(`New signing secret for ${id}: ${secret}`);
+      });
+    } catch (err) {
+      die(err);
+    }
+  });
+
 // --- daemon ---------------------------------------------------------------
+
+function readLimitedBody(req, maxBytes) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let total = 0;
+    let failed = false;
+    req.on('data', (chunk) => {
+      if (failed) return;
+      total += chunk.length;
+      if (total > maxBytes) {
+        failed = true;
+        const err = new Error(`request body exceeds ${maxBytes} bytes`);
+        err.code = 'PAYLOAD_TOO_LARGE';
+        reject(err);
+        req.resume();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => {
+      if (!failed) resolve(Buffer.concat(chunks));
+    });
+    req.on('error', (err) => {
+      if (!failed) {
+        failed = true;
+        reject(err);
+      }
+    });
+  });
+}
+
+function formatListenAddr(host, port) {
+  return host.includes(':') ? `[${host}]:${port}` : `${host}:${port}`;
+}
 
 program
   .command('daemon')
   .option('-i, --interval <seconds>', 'seconds between passes', (v) => parseFloat(v), DEFAULT_DAEMON_S)
   .option('--exit-when-idle', 'stop once nothing is left in flight')
+  .option('--listen <host:port>', 'bind an HTTP webhook receiver (default host 127.0.0.1, e.g. 127.0.0.1:8788)')
+  .option('--webhook-path <path>', 'HTTP path for incoming Gemini webhook POSTs', '/gemini-webhook')
+  .option('--webhook-secret <secret>', 'Standard Webhooks signing secret (or GEMCATCH_WEBHOOK_SECRET)')
+  .option('--webhook-audience <aud>', 'expected JWT audience for dynamic webhooks (or GEMCATCH_WEBHOOK_AUDIENCE)')
   .option('--json', 'newline-delimited JSON events on stdout')
-  .description('poll in-flight tasks on a loop so results are cached before they expire')
+  .description('poll in-flight tasks on a loop (and optionally listen for push webhooks) so results are cached before they expire')
   .action(async (opts) => {
     if (!Number.isFinite(opts.interval) || opts.interval <= 0) {
       return die(new Error(`--interval must be a positive number of seconds (got ${opts.interval})`));
     }
+    let listenSpec = null;
+    try {
+      if (opts.listen !== undefined) listenSpec = webhooksMod.parseListenAddress(opts.listen);
+    } catch (err) {
+      return die(err);
+    }
+    const webhookPath = webhooksMod.normalizeWebhookPath(opts.webhookPath);
+    const webhookSecret = opts.webhookSecret || process.env.GEMCATCH_WEBHOOK_SECRET || null;
+    const webhookAudience = opts.webhookAudience || process.env.GEMCATCH_WEBHOOK_AUDIENCE || null;
     const intervalMs = Math.max(1000, opts.interval * 1000);
     let stopping = false;
     let wake = null;
+    let webhookServer = null;
+    const activeRefreshes = new Map(); // taskId -> Promise
+    const pendingWebhookRequeue = new Set();
+
+    const event = (o) => {
+      if (opts.json) console.log(JSON.stringify(o));
+    };
+
+    const scheduleWebhookRefresh = (taskId) => {
+      if (stopping) return;
+      if (activeRefreshes.has(taskId)) {
+        pendingWebhookRequeue.add(taskId);
+        return;
+      }
+      const p = (async () => {
+        try {
+          for (;;) {
+            if (stopping) break;
+            const latest = store.getTask(taskId);
+            if (!latest || !latest.interaction_id || isDone(latest.status)) break;
+            let r;
+            try {
+              r = await refresh(latest);
+            } catch (err) {
+              const safeErr = webhooksMod.redactWebhookText(err.message, [], [webhookSecret]);
+              if (opts.json) {
+                event({
+                  event: 'error',
+                  id: latest.id,
+                  status: latest.status,
+                  source: 'webhook',
+                  error: safeErr,
+                });
+              } else {
+                console.error(
+                  `${edim(`[${hhmmss()}] ${latest.id}: `)}${ecolorStatus(latest.status)}  ${edim(safeErr)}`
+                );
+              }
+              break;
+            }
+            const changed = r.status !== latest.status;
+            const cont = isResumable(r.status) ? `gemcatch continue ${latest.id}` : null;
+            if (changed || isDone(r.status)) {
+              if (opts.json) {
+                event({
+                  event: 'update',
+                  id: latest.id,
+                  status: r.status,
+                  source: 'webhook',
+                  error: null,
+                  ...(cont ? { continue: cont } : {}),
+                });
+              } else {
+                const tail = cont ? `  ${edim(cont)}  ${edim('(webhook)')}` : `  ${edim('(webhook)')}`;
+                console.error(edim(`[${hhmmss()}] ${latest.id}: `) + ecolorStatus(r.status) + tail);
+              }
+            }
+            if (!pendingWebhookRequeue.delete(taskId) || isDone(r.status) || stopping) break;
+          }
+        } finally {
+          activeRefreshes.delete(taskId);
+          pendingWebhookRequeue.delete(taskId);
+          if (opts.exitWhenIdle && !stopping && wake && store.activeTasks().length === 0 && activeRefreshes.size === 0) {
+            wake();
+          }
+        }
+      })();
+      activeRefreshes.set(taskId, p);
+    };
+
+    const closeServer = () =>
+      new Promise((resolve) => {
+        if (!webhookServer) return resolve();
+        const srv = webhookServer;
+        webhookServer = null;
+        if (typeof srv.closeAllConnections === 'function') srv.closeAllConnections();
+        srv.close(() => resolve());
+      });
+
     // Finish the pass in progress, then exit cleanly -- never leave a polled
     // result unwritten because someone hit Ctrl-C. A *second* signal, though,
     // means "I don't want to wait for this pass" -- force-exit immediately with
@@ -2703,26 +3060,111 @@ program
     const stop = () => {
       if (stopping) process.exit(130);
       stopping = true;
+      if (webhookServer) {
+        if (typeof webhookServer.closeAllConnections === 'function') webhookServer.closeAllConnections();
+        webhookServer.close();
+      }
       if (wake) wake();
     };
     process.on('SIGINT', stop);
     process.on('SIGTERM', stop);
 
-    const event = (o) => {
-      if (opts.json) console.log(JSON.stringify(o));
-    };
+    let boundAddr = null;
+    if (listenSpec) {
+      webhookServer = http.createServer(async (req, res) => {
+        const sendJson = (code, body) => {
+          if (res.writableEnded) return;
+          res.writeHead(code, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify(body));
+        };
+        const reqPath = String(req.url || '/').split('?')[0];
+        if (reqPath !== webhookPath) {
+          return sendJson(404, { error: 'not found' });
+        }
+        if (req.method !== 'POST') {
+          res.setHeader('Allow', 'POST');
+          return sendJson(405, { error: 'method not allowed' });
+        }
+        let rawBody;
+        try {
+          rawBody = await readLimitedBody(req, webhooksMod.MAX_WEBHOOK_BODY_BYTES);
+        } catch (err) {
+          if (err && err.code === 'PAYLOAD_TOO_LARGE') {
+            return sendJson(413, { error: 'payload too large' });
+          }
+          return sendJson(400, { error: 'failed to read request body' });
+        }
+
+        // Fail closed: never accept unsigned or unverified webhook POSTs.
+        let verification;
+        try {
+          verification = await webhooksMod.verifyWebhookRequest(rawBody, req.headers, {
+            secret: webhookSecret,
+            audience: webhookAudience,
+          });
+        } catch (_) {
+          return sendJson(401, { error: 'webhook verification failed' });
+        }
+        if (!verification || !verification.valid) {
+          return sendJson(verification && verification.status ? verification.status : 401, {
+            error: 'invalid webhook signature',
+          });
+        }
+
+        let envelope;
+        try {
+          envelope = webhooksMod.parseWebhookEnvelope(rawBody);
+        } catch (_) {
+          return sendJson(400, { error: 'invalid webhook payload' });
+        }
+
+        // ACK immediately so Gemini never times out waiting on our downstream poll.
+        sendJson(200, { status: 'received' });
+
+        if (!envelope.isInteractionEvent || !envelope.interactionId || stopping) return;
+        let task;
+        try {
+          task = store.getTaskByInteractionId(envelope.interactionId);
+        } catch (_) {
+          return;
+        }
+        if (!task || isDone(task.status)) return;
+        scheduleWebhookRefresh(task.id);
+      });
+
+      try {
+        await new Promise((resolve, reject) => {
+          webhookServer.once('error', reject);
+          webhookServer.listen(listenSpec.port, listenSpec.host, () => {
+            webhookServer.removeListener('error', reject);
+            resolve();
+          });
+        });
+      } catch (err) {
+        webhookServer = null;
+        return die(new Error(`failed to bind webhook listener on ${opts.listen}: ${err.message}`));
+      }
+      const addr = webhookServer.address();
+      boundAddr = formatListenAddr(listenSpec.host, addr.port);
+    }
 
     if (!opts.json) {
+      const listenNote = boundAddr ? `; listening on http://${boundAddr}${webhookPath}` : '';
       console.error(
-        edim(`gemcatch daemon: polling every ${intervalMs / 1000}s. Store: ${store.DB_PATH}. Ctrl-C to stop.`)
+        edim(`gemcatch daemon: polling every ${intervalMs / 1000}s${listenNote}. Store: ${store.DB_PATH}. Ctrl-C to stop.`)
       );
     }
-    event({ event: 'start', interval_s: intervalMs / 1000, db: store.DB_PATH });
+    event({
+      event: 'start',
+      interval_s: intervalMs / 1000,
+      db: store.DB_PATH,
+      ...(boundAddr ? { listen: boundAddr, webhook_path: webhookPath } : {}),
+    });
 
     for (;;) {
       let pass = [];
       try {
-        pass = await syncPass();
+        pass = await syncPass({ skipIds: activeRefreshes });
       } catch (err) {
         // syncPass swallows per-task failures, so reaching here means the store
         // itself is unhappy (locked, full disk). Report it and keep looping --
@@ -2750,7 +3192,9 @@ program
       }
 
       if (stopping) break;
-      if (opts.exitWhenIdle && !pass.some((r) => !isDone(r.status))) break;
+      if (opts.exitWhenIdle && !pass.some((r) => !isDone(r.status)) && activeRefreshes.size === 0 && store.activeTasks().length === 0) {
+        break;
+      }
 
       await new Promise((resolve) => {
         const t = setTimeout(() => {
@@ -2766,6 +3210,10 @@ program
       if (stopping) break;
     }
 
+    await closeServer();
+    if (activeRefreshes.size) {
+      await Promise.allSettled([...activeRefreshes.values()]);
+    }
     event({ event: 'stop' });
     if (!opts.json) console.error(edim('gemcatch daemon: stopped.'));
     store.close();

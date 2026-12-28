@@ -89,6 +89,7 @@ function migrate(d) {
   d.exec('CREATE INDEX IF NOT EXISTS idx_tasks_created_at ON tasks (created_at DESC)');
   d.exec('CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks (status)');
   d.exec('CREATE INDEX IF NOT EXISTS idx_tasks_content_key ON tasks (content_key, status, created_at DESC)');
+  d.exec('CREATE INDEX IF NOT EXISTS idx_tasks_interaction_id ON tasks (interaction_id)');
   d.exec(LEASE_SCHEMA);
   d.exec('CREATE INDEX IF NOT EXISTS idx_spend_leases_expires_at ON spend_leases (expires_at)');
   d.exec('CREATE INDEX IF NOT EXISTS idx_spend_leases_task_id ON spend_leases (task_id)');
@@ -185,6 +186,14 @@ function getTask(id) {
     throw e;
   }
   return hits[0] || null;
+}
+
+function getTaskByInteractionId(interactionId) {
+  if (!interactionId) return null;
+  return (
+    db().prepare('SELECT * FROM tasks WHERE interaction_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1').get(String(interactionId)) ||
+    null
+  );
 }
 
 function updateTask(id, sets, params, extra, keys) {
@@ -512,6 +521,7 @@ module.exports = {
   newLeaseOwner,
   createTask,
   getTask,
+  getTaskByInteractionId,
   childTasks,
   setInteraction,
   setLastEventId,

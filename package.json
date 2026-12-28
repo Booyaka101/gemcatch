@@ -14,6 +14,7 @@
     "status.js",
     "tar.js",
     "verify.js",
+    "webhooks.js",
     "README.md",
     "LICENSE",
     "CHANGELOG.md"
