@@ -6377,6 +6377,11 @@ async function submit(prompt, args, extra) {
     };
     assert.strictEqual(webhooksMod.verifyStaticWebhook(sampleBody, staleHeaders, staticSecret).valid, false);
     assert.strictEqual(webhooksMod.verifyStaticWebhook(sampleBody, { 'webhook-id': 'msg_03' }, staticSecret).valid, false);
+    // Truncated signature length must fail closed without throwing from timingSafeEqual
+    assert.strictEqual(
+      webhooksMod.verifyStaticWebhook(sampleBody, { ...goodHeaders, 'webhook-signature': 'v1,AAAA' }, staticSecret).valid,
+      false
+    );
 
     // 2. Unit tests: verifyDynamicWebhook (RSA-2048 JWKS + kid rotation + Ed25519 v1a)
     const rsa1 = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
@@ -6420,13 +6425,22 @@ async function submit(prompt, args, extra) {
         { jwksUrl, audience: 'https://wrong.example.com' }
       );
       assert.strictEqual(dynBadAud.valid, false);
-      // Tampered body fails body_sha256 check
+      // Tampered body fails body_sha256 check, and empty body_sha256 must fail closed (not fall through)
       const dynTamperBody = await webhooksMod.verifyDynamicWebhook(
         sampleBody + 'x',
         { 'webhook-signature': jwtOk },
         { jwksUrl, audience: 'https://hooks.example.com/gemini' }
       );
       assert.strictEqual(dynTamperBody.valid, false);
+      const jwtEmptyHash = signRs256Jwt(
+        rsa1.privateKey,
+        { alg: 'RS256', kid: 'rsa-k1' },
+        { aud: 'https://hooks.example.com/gemini', exp: nowSec + 300, body_sha256: '' }
+      );
+      assert.strictEqual(
+        (await webhooksMod.verifyDynamicWebhook(sampleBody, { 'webhook-signature': jwtEmptyHash }, { jwksUrl })).valid,
+        false
+      );
       // Expired JWT rejected
       const jwtExpired = signRs256Jwt(
         rsa1.privateKey,

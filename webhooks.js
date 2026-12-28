@@ -168,7 +168,10 @@ async function fetchJwks(jwksUrl, opts) {
       signal: AbortSignal.timeout(o.timeoutMs || 10000),
     });
   } catch (err) {
-    throw fail(`failed to fetch JWKS from ${shownUrl(jwksUrl)}: ${err.message}`, 'JWKS_FETCH_FAILED');
+    throw fail(
+      `failed to fetch JWKS from ${shownUrl(jwksUrl)}: ${redactWebhookText(err.message, [jwksUrl])}`,
+      'JWKS_FETCH_FAILED'
+    );
   }
   if (!res.ok) {
     throw fail(`JWKS endpoint returned HTTP ${res.status}`, 'JWKS_FETCH_FAILED');
@@ -215,7 +218,7 @@ function findRsaJwk(keys, kid) {
 }
 
 function verifyBodyHashClaim(rawBuf, payload) {
-  const claim = payload.body_sha256 || payload.sha256 || payload.body_hash;
+  const claim = payload.body_sha256 ?? payload.sha256 ?? payload.body_hash;
   if (claim == null) return true;
   if (typeof claim !== 'string' || !claim.trim()) return false;
   const expected = crypto.createHash('sha256').update(rawBuf).digest();

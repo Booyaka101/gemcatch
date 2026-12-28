@@ -3044,14 +3044,18 @@ program
       activeRefreshes.set(taskId, p);
     };
 
-    const closeServer = () =>
-      new Promise((resolve) => {
-        if (!webhookServer) return resolve();
-        const srv = webhookServer;
-        webhookServer = null;
+    let closeServerPromise = null;
+    const closeServer = () => {
+      if (closeServerPromise) return closeServerPromise;
+      if (!webhookServer) return Promise.resolve();
+      const srv = webhookServer;
+      webhookServer = null;
+      closeServerPromise = new Promise((resolve) => {
         if (typeof srv.closeAllConnections === 'function') srv.closeAllConnections();
         srv.close(() => resolve());
       });
+      return closeServerPromise;
+    };
 
     // Finish the pass in progress, then exit cleanly -- never leave a polled
     // result unwritten because someone hit Ctrl-C. A *second* signal, though,
@@ -3060,10 +3064,7 @@ program
     const stop = () => {
       if (stopping) process.exit(130);
       stopping = true;
-      if (webhookServer) {
-        if (typeof webhookServer.closeAllConnections === 'function') webhookServer.closeAllConnections();
-        webhookServer.close();
-      }
+      closeServer();
       if (wake) wake();
     };
     process.on('SIGINT', stop);

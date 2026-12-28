@@ -1793,7 +1793,7 @@ async function callWebhook(sdkMethod, sdkArgs, restPath, restInit, redactUrls) {
       return restJson(`${API_ROOT}/webhooks${restPath}`, { headers: restHeaders(), ...restInit });
     });
   } catch (err) {
-    throw redactUrls && redactUrls.length ? redactError(err, null, null, redactUrls) : err;
+    throw redactError(err, null, null, redactUrls || []);
   }
 }
 
