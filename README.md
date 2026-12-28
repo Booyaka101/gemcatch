@@ -62,7 +62,7 @@ That solves the server half. The client half is still on you: you get back an in
 
 ## Quick Start
 
-Needs Node.js 22+ and a Gemini API key. **Getting a key needs no billing account and no card.** `gemini-4-hydrogen` (the default model, GA since November 2026) runs free within the [free tier's](https://ai.google.dev/gemini-api/docs/pricing) daily quota; past that, paid rates apply.
+Needs Node.js 22+ and a Gemini API key. **Getting a key needs no billing account and no card.** `gemini-helium` (the default model, GA since December 2026) runs free within the [free tier's](https://ai.google.dev/gemini-api/docs/pricing) daily quota; past that, paid rates apply ($1.50 input / $7.50 output / $0.075 cached per 1M tokens, with five thinking levels from `minimal` to `xhigh`).
 
 1. Get a key at **<https://aistudio.google.com/apikey>**
 2. Put it in your environment:
@@ -135,7 +135,8 @@ CREATE TABLE tasks (id TEXT PRIMARY KEY, prompt TEXT, interaction_id TEXT,
 --      collaborative_planning, previous_interaction_id, kind, parent_id,
 --      tools_json, attachments_json, visualization, images_json, thinking_level,
 --      max_output_tokens, continuation_token, last_event_id, environment_id,
---      agent_model, content_key, estimated_cost_usd
+--      agent_model, content_key, estimated_cost_usd, service_tier,
+--      observed_service_tier
 -- spend_leases: content_key (UNIQUE), owner, task_id, acquired_at, heartbeat_at, expires_at
 ```
 
@@ -148,7 +149,7 @@ CREATE TABLE tasks (id TEXT PRIMARY KEY, prompt TEXT, interaction_id TEXT,
 
 Duplicate research submissions never double-spend by default:
 
-- **Content-addressed memoization**: `research` and `batch` compute a deterministic SHA-256 `content_key` over the normalized prompt, resolved model/agent, system instruction, generation options, canonicalized tools, attachment content hashes, and local `--seed` directory hashes. If an identical completed task exists in SQLite, `gemcatch` serves it at zero spend. Pass `--no-cache` to bypass completed cache hits.
+- **Content-addressed memoization**: `research` and `batch` compute a deterministic SHA-256 `content_key` over the normalized prompt, resolved model/agent, system instruction, generation options, service tier, canonicalized tools, attachment content hashes, and local `--seed` directory hashes. If an identical completed task exists in SQLite, `gemcatch` serves it at zero spend. Pass `--no-cache` to bypass completed cache hits.
 - **Atomic `UNIQUE` in-flight spend leases**: Before calling the API, `gemcatch` atomically acquires a row in `spend_leases` (`content_key TEXT NOT NULL UNIQUE`) inside an `IMMEDIATE` SQLite transaction. Concurrent duplicate jobs targeting the same content key see the active lease instead of double-spending (`research -w` attaches to the in-flight task, while non-watching calls return the lease status and task ID). Leases carry a TTL (`GEMCATCH_LEASE_TTL_MS`, default 30 minutes), refresh on poll heartbeats, and release automatically on completion, cancellation, or submission failure. Pass `--force` to bypass both cache and active leases.
 - **Empirical cost quantiles**: Completed runs persist `estimated_cost_usd` (or derive it from stored token usage), and `gemcatch stats` plus pre-flight `--dry-run` and agent spend confirmations report historical `p50`, `p75`, `p90`, and `p95` cost quantiles per model/agent.
 
@@ -205,7 +206,7 @@ flowchart LR
 
 | Workflow | Entry command | Notes |
 | --- | --- | --- |
-| One-shot background task | `gemcatch research "<prompt>"` | Default model `gemini-4-hydrogen`; returns task ID immediately |
+| One-shot background task | `gemcatch research "<prompt>"` | Default model `gemini-helium`; supports `--tier flex\|priority\|standard` |
 | Scatter/gather batch | `gemcatch batch questions.txt` | Shares one `batch-xxxxxx` tag; collect with `export` or `digest` |
 | Deep Research + plan gate | `gemcatch research "..." --agent deep-research --plan` | Review, `refine`, and `approve` before paying for the full run |
 | Sandboxed coding agent | `gemcatch research "..." -a antigravity --seed ./app` | Runs in remote sandbox; download outputs via `gemcatch artifacts` |
@@ -278,8 +279,9 @@ Statuses come straight from the API: `queued`, `in_progress`, `requires_action`,
 | --- | --- | --- |
 | `--json` | most commands | Machine-readable output. |
 | `-m, --model <id>` | `research`, `batch`, `followup`, `continue` | Override the model. |
-| `--thinking-level <level>` | `research`, `batch`, `followup`, `continue` | Reasoning depth: `low`, `medium`, `high` (`xhigh` on `gemini-4-hydrogen` and `gemini-4-neon`; `minimal` on older 3.x models). |
+| `--thinking-level <level>` | `research`, `batch`, `followup`, `continue` | Reasoning depth: `minimal`, `low`, `medium`, `high`, `xhigh` (`gemini-helium` supports all five; `xhigh` also on `gemini-4-hydrogen` and `gemini-4-neon`; `minimal` also on Gemini 3.x except `gemini-3.8-flash`). |
 | `--max-output-tokens <n>` | `research`, `batch`, `followup`, `continue` | Maximum output tokens (`1` to `1048576`). Values over `65536` enable multi-hop Long Decode. |
+| `--tier <tier>` | `research`, `batch`, `followup`, `continue` | Inference service tier for model runs: `standard` (1.0x), `flex` (0.5x paid rates, variable latency), or `priority` (1.8x paid rates). Default: `GEMCATCH_SERVICE_TIER` or `standard`. |
 | `-a, --agent <id>` | `research`, `batch` | Submit to a [research or coding agent](#research-agents) instead of a model. Mutually exclusive with `--model`. |
 | `--agent-model <id>` | `research`, `batch`, `followup` | Override model on `--agent antigravity` (`gemini-4-hydrogen`, `gemini-4-carbon`, `gemini-4-neon`, `gemini-3.8-flash`, `gemini-3.6-flash`, `gemini-3.5-flash-lite`). |
 | `--env <remote\|id>` | `research`, `batch`, `followup` | Sandbox environment for Antigravity runs (`remote`, an existing `environment_id`, or `none`). |
@@ -463,7 +465,7 @@ That's the chain above: one plan, one refinement, one run, three tasks at the sa
 - Only runs that **reached the server** are priced. A submit that failed before it left the machine (bad key, rejected agent id) is still counted under "Agent runs" as an attempt, but it costs nothing and isn't billed.
 - An agent with **no published band** totals to `unknown`, never to `$0.00`. Quoting zero for a run that costs real money is the one thing a spend guard must not do.
 
-For model runs and Antigravity runs that return token `usage` metadata, `gemcatch stats` (and `stats --json`) also reports `Token usage` totals and `Token spend` at standard paid-tier per-token rates (including cached-token discounts and thinking tokens, and mapping legacy `gemini-4-argon` rows to `gemini-4-carbon`). Deep Research runs are excluded from `token_spend` because they are billed per task, and rows with unknown models or total-only counts without an input/output breakdown are tallied as `unpriced`.
+For model runs and Antigravity runs that return token `usage` metadata, `gemcatch stats` (and `stats --json`) also reports `Token usage` totals and `Token spend` at tier-adjusted paid-tier per-token rates (`standard` 1.0x, `flex` 0.5x with no free tier, `priority` 1.8x, including cached-token discounts and thinking tokens, and mapping legacy `gemini-4-argon` rows to `gemini-4-carbon`). When Google downgrades a `priority` request to `standard` (reported via the `x-gemini-service-tier` response header), `gemcatch` records `observed_service_tier` in SQLite, bills the run at 1.0x in `token_spend` and `cost_quantiles`, and notes the downgrade in `stats`. Deep Research runs are excluded from `token_spend` because they are billed per task, and rows with unknown models or total-only counts without an input/output breakdown are tallied as `unpriced`.
 
 `list` shows the chain as one thing, and `export` follows it to the report:
 
@@ -507,7 +509,7 @@ Drop `--plan` and the first two lines become the 0.4.0 one-shot flow, which stil
 
 #### Follow up on a completed report or task: `gemcatch followup`
 
-Once a Deep Research report (or any model task) finishes, you can ask follow-up questions against its `interaction_id` without repeating the prompt or re-running the research agent. Follow-ups run with a model, defaulting to the parent task's model or `gemini-4-hydrogen` for agent reports:
+Once a Deep Research report (or any model task) finishes, you can ask follow-up questions against its `interaction_id` without repeating the prompt or re-running the research agent. Follow-ups run with a model, defaulting to the parent task's model or `gemini-helium` for agent reports:
 
 ```console
 $ gemcatch followup ab12cd34 "Focus only on EMEA margins"
@@ -584,7 +586,22 @@ Task c10f8a21 submitted (continues 9a4b12f0).
 ...
 ```
 
-`continue` passes `previous_interaction_id` and `continuation_token` with the parent's model, system instruction, and generation settings, and prepends the earlier hops' partial output when the continuation finishes. `--max-output-tokens` applies to model runs only and is refused with `--agent`. You can also opt a running or paused task into automatic hop continuation with `gemcatch watch <id> --continue`. When exporting with `gemcatch export --format json`, continuation rows include a `continuation` rollup object (`root_id`, `hops`, `hop_ids`, and summed `usage` across all hops).
+`continue` passes `previous_interaction_id` and `continuation_token` with the parent's model, system instruction, service tier, and generation settings, and prepends the earlier hops' partial output when the continuation finishes. `--max-output-tokens` applies to model runs only and is refused with `--agent`. You can also opt a running or paused task into automatic hop continuation with `gemcatch watch <id> --continue`. When exporting with `gemcatch export --format json`, continuation rows include a `continuation` rollup object (`root_id`, `hops`, `hop_ids`, and summed `usage` across all hops).
+
+#### Inference service tiers: `--tier` and `GEMCATCH_SERVICE_TIER`
+
+Model runs (`research`, `batch`, `followup`, and `continue`) accept `--tier <standard|flex|priority>` (or the `GEMCATCH_SERVICE_TIER` environment variable):
+
+- **`standard`** (default, 1.0x): standard latency and pricing; omits `service_tier` on the wire so plain requests stay unchanged.
+- **`flex`** (0.5x paid rates): 50% token discount on paid-tier accounts in exchange for variable latency and sheddable capacity. Retries on HTTP 503/429 always keep `service_tier: "flex"` and never auto-fallback to standard rates.
+- **`priority`** (1.8x paid rates): lower-latency serving. If Google downgrades a request to `standard`, `gemcatch` captures the `x-gemini-service-tier` response header in SQLite and bills the run at 1.0x in `stats` and `cost_quantiles`.
+
+Non-standard tiers apply to model runs only and are rejected upfront on `--agent` runs before spend confirmation. Memoization keys (`content_key`) isolate `flex`, `priority`, and `standard` so cached runs never collide across tiers.
+
+```console
+$ gemcatch research "Compare SQLite WAL and rollback journals" --thinking-level minimal --tier flex --dry-run
+Would submit to gemini-helium (thinking: minimal, tier: flex, 50% off standard paid rates): Compare SQLite WAL and rollback journals. Nothing submitted (--dry-run).
+```
 
 </details>
 
@@ -603,11 +620,11 @@ $ gemcatch research "Summarize key claims from this segment" \
     --attach "https://www.youtube.com/watch?v=dQw4w9WgXcQ" \
     --clip 7:00-7:45 --fps 2 --layers frames,transcript --dry-run
 Attachments: https://www.youtube.com/watch?v=dQw4w9WgXcQ (url, clip 420s-465s, fps 2, layers frames,transcript)
-Would submit to gemini-4-hydrogen: Summarize key claims from this segment. Nothing submitted (--dry-run).
+Would submit to gemini-helium: Summarize key claims from this segment. Nothing submitted (--dry-run).
 
 $ gemcatch research "Audit Q4 EBITDA formulas" --attach model.xlsx --sheet 2 --cells A1:H50 --dry-run
 Attachments: model.xlsx (inline, 12 KB, sheet 2, cells A1:H50)
-Would submit to gemini-4-hydrogen: Audit Q4 EBITDA formulas. Nothing submitted (--dry-run).
+Would submit to gemini-helium: Audit Q4 EBITDA formulas. Nothing submitted (--dry-run).
 
 $ gemcatch research "Which region is growing fastest, and does the board pack agree?" --agent deep-research \
     --attach sales-2026.csv --attach q3-board-pack.pdf --attach whiteboard.png \
@@ -705,13 +722,14 @@ gemcatch verify 8f3a1c04 --models gemini-4-neon --strict
 
 </details>
 
-<details><summary><strong>Environment variables (16 variables)</strong></summary>
+<details><summary><strong>Environment variables (17 variables)</strong></summary>
 
 | Variable | Purpose |
 | --- | --- |
 | `GEMINI_API_KEY` | Your API key. `GOOGLE_API_KEY` also works. |
 | `GEMCATCH_HOME` | Where `tasks.db` lives. Default `~/.gemcatch`. |
-| `GEMCATCH_MODEL` | Default model. Default `gemini-4-hydrogen`. |
+| `GEMCATCH_MODEL` | Default model. Default `gemini-helium`. |
+| `GEMCATCH_SERVICE_TIER` | Default inference service tier for model runs (`standard`, `flex`, `priority`). Unset uses `standard`. |
 | `GEMCATCH_POLL_MS` | `watch` poll interval in ms. Default `10000`. |
 | `GEMCATCH_UPLOAD_POLL_MS` | How often an upload still being processed by the Files API is checked, in ms. Default `2000`. |
 | `GEMCATCH_DAEMON_S` | `daemon` interval in seconds. Default `300`. |

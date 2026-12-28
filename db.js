@@ -65,6 +65,9 @@ const MIGRATIONS = [
   // 0.13.0: content-addressed task memoization key and empirical USD cost.
   ['content_key', 'TEXT'],
   ['estimated_cost_usd', 'REAL'],
+  // 0.14.0: Gemini API inference service tiers (requested vs observed x-gemini-service-tier).
+  ['service_tier', 'TEXT'],
+  ['observed_service_tier', 'TEXT'],
 ];
 
 const LEASE_SCHEMA =
@@ -128,11 +131,13 @@ function createTask(fields) {
       'INSERT INTO tasks (id, prompt, status, created_at, updated_at, model, system_instruction, tag, agent, ' +
         'kind, parent_id, collaborative_planning, previous_interaction_id, ' +
         'tools_json, attachments_json, visualization, images_json, thinking_level, ' +
-        'max_output_tokens, continuation_token, last_event_id, environment_id, agent_model, content_key, estimated_cost_usd) ' +
+        'max_output_tokens, continuation_token, last_event_id, environment_id, agent_model, content_key, estimated_cost_usd, ' +
+        'service_tier, observed_service_tier) ' +
         'VALUES (@id, @prompt, @status, @now, @now, @model, @system_instruction, @tag, @agent, ' +
         '@kind, @parent_id, @collaborative_planning, @previous_interaction_id, ' +
         '@tools_json, @attachments_json, @visualization, @images_json, @thinking_level, ' +
-        '@max_output_tokens, @continuation_token, @last_event_id, @environment_id, @agent_model, @content_key, @estimated_cost_usd)'
+        '@max_output_tokens, @continuation_token, @last_event_id, @environment_id, @agent_model, @content_key, @estimated_cost_usd, ' +
+        '@service_tier, @observed_service_tier)'
     )
     .run({
       id,
@@ -161,6 +166,8 @@ function createTask(fields) {
       agent_model: t.agentModel || null,
       content_key: t.contentKey || null,
       estimated_cost_usd: typeof t.estimatedCostUsd === 'number' && Number.isFinite(t.estimatedCostUsd) ? t.estimatedCostUsd : null,
+      service_tier: t.serviceTier || null,
+      observed_service_tier: t.observedServiceTier || null,
     });
   return id;
 }
@@ -197,6 +204,7 @@ function setInteraction(id, interactionId, status, extra) {
   updateTask(id, ['interaction_id = @interactionId', 'status = @status'], { interactionId, status }, extra, [
     'environment_id',
     'last_event_id',
+    'observed_service_tier',
   ]);
 }
 
@@ -223,6 +231,7 @@ function setStatus(id, status, extra) {
       'last_event_id',
       'environment_id',
       'estimated_cost_usd',
+      'observed_service_tier',
     ]
   );
 }
@@ -326,7 +335,7 @@ function kindCounts() {
 function usageRows() {
   return db()
     .prepare(
-      'SELECT id, model, agent, agent_model, status, kind, parent_id, usage, estimated_cost_usd FROM tasks ' +
+      'SELECT id, model, agent, agent_model, status, kind, parent_id, usage, estimated_cost_usd, service_tier, observed_service_tier FROM tasks ' +
         'WHERE interaction_id IS NOT NULL AND usage IS NOT NULL ORDER BY created_at ASC'
     )
     .all();
@@ -351,7 +360,7 @@ function completedCostRows(opts) {
   }
   return db()
     .prepare(
-      `SELECT id, model, agent, agent_model, status, kind, usage, estimated_cost_usd, created_at FROM tasks ` +
+      `SELECT id, model, agent, agent_model, status, kind, usage, estimated_cost_usd, service_tier, observed_service_tier, created_at FROM tasks ` +
         `WHERE ${where.join(' AND ')} ORDER BY created_at ASC`
     )
     .all(params);

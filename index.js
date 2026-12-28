@@ -190,7 +190,7 @@ function spendLine(agentId, count, planning, extra) {
   const isAg = gemini.isAntigravityAgent(agentId);
   const metaParts = [];
   if (isAg) {
-    metaParts.push(`model: ${e.agentModel || gemini.DEFAULT_MODEL}`);
+    metaParts.push(`model: ${e.agentModel || gemini.DEFAULT_ANTIGRAVITY_MODEL}`);
     if (e.env && e.env !== 'none') metaParts.push(`env: ${e.env}`);
   }
   const meta = metaParts.length ? ` (${metaParts.join(', ')})` : '';
@@ -279,6 +279,7 @@ function buildContentKeyForRun(spec) {
     collaborativePlanning: spec.collaborativePlanning,
     thinkingLevel: spec.thinkingLevel || null,
     maxOutputTokens: spec.maxOutputTokens,
+    serviceTier: spec.serviceTier || null,
     visualization: spec.src && spec.src.visualization ? spec.src.visualization : null,
     environment: spec.envArg || null,
     tools: spec.src && spec.src.tools ? sources.withEnv(spec.src.tools) : null,
@@ -693,12 +694,16 @@ function addModelConfigOptions(cmd) {
     .addOption(
       new Option(
         '--thinking-level <level>',
-        'reasoning depth for model runs (low, medium, high, xhigh; minimal on most 3.x models)'
+        'reasoning depth for model runs (minimal, low, medium, high, xhigh)'
       ).choices(gemini.THINKING_LEVELS)
     )
     .option(
       '--max-output-tokens <n>',
       `maximum output tokens (1..${gemini.MAX_OUTPUT_TOKENS_LIMIT}; > ${gemini.LONG_DECODE_THRESHOLD} enables multi-hop Long Decode)`
+    )
+    .option(
+      '--tier <tier>',
+      'inference service tier for model runs (standard, flex, priority; default: GEMCATCH_SERVICE_TIER or standard)'
     );
 }
 
@@ -724,26 +729,45 @@ function addWatchStreamOptions(cmd) {
 function resolveModelConfig(opts, model, agent, cfgOpts) {
   gemini.validateThinkingLevel(opts.thinkingLevel, model, agent);
   const maxOutputTokens = gemini.validateMaxOutputTokens(opts.maxOutputTokens, agent);
+  const rawTier =
+    opts.tier !== undefined
+      ? opts.tier
+      : opts.serviceTier !== undefined
+        ? opts.serviceTier
+        : agent
+          ? undefined
+          : gemini.DEFAULT_SERVICE_TIER;
+  const serviceTier = gemini.validateServiceTier(rawTier, agent);
   if (!(cfgOpts && cfgOpts.quiet) && maxOutputTokens !== undefined && maxOutputTokens > gemini.LONG_DECODE_THRESHOLD) {
     console.error(
       `Note: --max-output-tokens ${maxOutputTokens} exceeds ${gemini.LONG_DECODE_THRESHOLD} and triggers multi-hop Long Decode ` +
         '(each hop re-prefills prior tokens, discounted 95% by implicit caching).'
     );
   }
-  return { thinkingLevel: opts.thinkingLevel, maxOutputTokens };
+  return { thinkingLevel: opts.thinkingLevel, maxOutputTokens, serviceTier };
 }
 
-function modelConfigLabel(thinkingLevel, maxOutputTokens) {
+function serviceTierLabel(serviceTier) {
+  if (serviceTier === 'flex') return 'tier: flex, 50% off standard paid rates';
+  if (serviceTier === 'priority') return 'tier: priority, 1.8x standard paid rates';
+  if (serviceTier === 'standard') return 'tier: standard';
+  return null;
+}
+
+function modelConfigLabel(thinkingLevel, maxOutputTokens, serviceTier) {
   const parts = [];
   if (thinkingLevel) parts.push(`thinking: ${thinkingLevel}`);
   if (maxOutputTokens !== undefined) parts.push(`max_output_tokens: ${maxOutputTokens}`);
+  const tierPart = serviceTierLabel(serviceTier);
+  if (tierPart) parts.push(tierPart);
   return parts.length ? ` (${parts.join(', ')})` : '';
 }
 
-function modelConfigJson(thinkingLevel, maxOutputTokens) {
+function modelConfigJson(thinkingLevel, maxOutputTokens, serviceTier) {
   return {
     ...(thinkingLevel ? { thinking_level: thinkingLevel } : {}),
     ...(maxOutputTokens !== undefined ? { max_output_tokens: maxOutputTokens } : {}),
+    ...(serviceTier ? { service_tier: serviceTier } : {}),
   };
 }
 
@@ -1190,9 +1214,19 @@ function persistOutcome(task, r, parentTask) {
       if (failText) extra.error = redactFor(task, failText);
     }
   }
+  const effectiveObserved = r.observedServiceTier || task.observed_service_tier || null;
+  if (r.observedServiceTier) {
+    extra.observed_service_tier = r.observedServiceTier;
+    task.observed_service_tier = r.observedServiceTier;
+  }
   if (r.usage) {
     extra.usage = JSON.stringify(r.usage);
-    const costUsd = gemini.resolveTaskCostUsd({ ...task, usage: r.usage });
+    const costUsd = gemini.resolveTaskCostUsd({
+      ...task,
+      usage: r.usage,
+      observed_service_tier: effectiveObserved,
+      estimated_cost_usd: null,
+    });
     if (costUsd !== null) extra.estimated_cost_usd = costUsd;
   }
   if (r.environmentId) {
@@ -1213,6 +1247,7 @@ function recordSubmitResult(id, r, parentTask) {
   store.setInteraction(id, r.interactionId, r.status, {
     ...(r.environmentId ? { environment_id: r.environmentId } : {}),
     ...(r.lastEventId ? { last_event_id: r.lastEventId } : {}),
+    ...(r.observedServiceTier ? { observed_service_tier: r.observedServiceTier } : {}),
   });
   if (isDone(r.status) || r.continuationToken || r.usage) {
     persistOutcome(store.getTask(id), r, parentTask);
@@ -1318,6 +1353,7 @@ addSourceOptions(research)
         collaborativePlanning: planning,
         thinkingLevel: cfg.thinkingLevel,
         maxOutputTokens: cfg.maxOutputTokens,
+        serviceTier: cfg.serviceTier,
         src,
         seed,
         envArg,
@@ -1338,7 +1374,7 @@ addSourceOptions(research)
             ...(opts.agentModel ? { agent_model: opts.agentModel } : {}),
             ...(envArg ? { environment: envArg } : {}),
             ...previewSeed(seed),
-            ...modelConfigJson(cfg.thinkingLevel, cfg.maxOutputTokens),
+            ...modelConfigJson(cfg.thinkingLevel, cfg.maxOutputTokens, cfg.serviceTier),
             plan: !!opts.plan,
             prompt,
             content_key: contentKey,
@@ -1358,7 +1394,7 @@ addSourceOptions(research)
               for (const line of sources.describe(src)) console.log(line);
               const empLine = empiricalCostLine(empirical, 1);
               if (empLine) console.log(empLine);
-              const label = modelConfigLabel(cfg.thinkingLevel, cfg.maxOutputTokens);
+              const label = modelConfigLabel(cfg.thinkingLevel, cfg.maxOutputTokens, cfg.serviceTier);
               console.log(`Would submit to ${opts.model}${label}: ${snippet(prompt)}. Nothing submitted (--dry-run).`);
             }
             if (cached) console.log(`Memoization: cache hit on completed task ${cached.id} (0 spend unless --no-cache).`);
@@ -1432,6 +1468,7 @@ addSourceOptions(research)
         collaborativePlanning: planning,
         thinkingLevel: cfg.thinkingLevel,
         maxOutputTokens: cfg.maxOutputTokens,
+        serviceTier: cfg.serviceTier,
         contentKey,
         ...sourceColumns(src, attached.record),
       });
@@ -1445,6 +1482,7 @@ addSourceOptions(research)
         collaborativePlanning: planning,
         thinkingLevel: cfg.thinkingLevel,
         maxOutputTokens: cfg.maxOutputTokens,
+        serviceTier: cfg.serviceTier,
         ...sourceArgs(src, attached.items),
       };
       if (opts.watch) {
@@ -1464,6 +1502,8 @@ addSourceOptions(research)
           interaction_id: r.interactionId,
           status: r.status,
           kind: opts.plan ? 'plan' : 'task',
+          ...(cfg.serviceTier ? { service_tier: cfg.serviceTier } : {}),
+          ...(r.observedServiceTier ? { observed_service_tier: r.observedServiceTier } : {}),
           ...(r.environmentId ? { environment_id: r.environmentId } : {}),
         },
         () => console.log(`${opts.plan ? 'Plan task' : 'Task'} ${id} submitted. Run: gemcatch get ${id} when ready.`)
@@ -1613,6 +1653,7 @@ addSourceOptions(batch)
           collaborativePlanning: planning,
           thinkingLevel: cfg.thinkingLevel,
           maxOutputTokens: cfg.maxOutputTokens,
+          serviceTier: cfg.serviceTier,
           src,
           seed,
           envArg,
@@ -1628,7 +1669,7 @@ addSourceOptions(batch)
           ...(opts.agentModel ? { agent_model: opts.agentModel } : {}),
           ...(envArg ? { environment: envArg } : {}),
           ...previewSeed(seed),
-          ...modelConfigJson(cfg.thinkingLevel, cfg.maxOutputTokens),
+          ...modelConfigJson(cfg.thinkingLevel, cfg.maxOutputTokens, cfg.serviceTier),
           plan: !!opts.plan,
           prompts,
           ...(empirical ? { empirical_cost_quantiles: empirical } : {}),
@@ -1649,7 +1690,7 @@ addSourceOptions(batch)
             for (const line of sources.describe(src)) console.log(line);
             const empLine = empiricalCostLine(empirical, prompts.length);
             if (empLine) console.log(empLine);
-            const label = modelConfigLabel(cfg.thinkingLevel, cfg.maxOutputTokens);
+            const label = modelConfigLabel(cfg.thinkingLevel, cfg.maxOutputTokens, cfg.serviceTier);
             console.log(`Batch ${tag}${label}: ${prompts.length} prompt(s) would be submitted:`);
             for (const p of prompts) console.log(`  ${snippet(p)}`);
           }
@@ -1760,6 +1801,7 @@ addSourceOptions(batch)
           collaborativePlanning: planning,
           thinkingLevel: cfg.thinkingLevel,
           maxOutputTokens: cfg.maxOutputTokens,
+          serviceTier: cfg.serviceTier,
           contentKey,
           ...sourceColumns(src, attached.record),
         });
@@ -1777,6 +1819,7 @@ addSourceOptions(batch)
             collaborativePlanning: planning,
             thinkingLevel: cfg.thinkingLevel,
             maxOutputTokens: cfg.maxOutputTokens,
+            serviceTier: cfg.serviceTier,
             ...sourceArgs(src, attached.items),
           });
           if (!r.environmentId && dbEnvId(promptEnv)) r.environmentId = dbEnvId(promptEnv);
@@ -2108,14 +2151,14 @@ addWatchStreamOptions(
           {
             dry_run: true,
             model,
-            ...modelConfigJson(cfg.thinkingLevel, cfg.maxOutputTokens),
+            ...modelConfigJson(cfg.thinkingLevel, cfg.maxOutputTokens, cfg.serviceTier),
             kind: 'followup',
             parent_id: parent.id,
             previous_interaction_id: parent.interaction_id,
             input: text,
           },
           () => {
-            const label = modelConfigLabel(cfg.thinkingLevel, cfg.maxOutputTokens);
+            const label = modelConfigLabel(cfg.thinkingLevel, cfg.maxOutputTokens, cfg.serviceTier);
             console.log(
               `Would submit follow-up on ${parent.id} to ${model}${label}: ${snippet(text)}. Nothing submitted (--dry-run).`
             );
@@ -2133,6 +2176,7 @@ addWatchStreamOptions(
         previousInteractionId: parent.interaction_id,
         thinkingLevel: cfg.thinkingLevel,
         maxOutputTokens: cfg.maxOutputTokens,
+        serviceTier: cfg.serviceTier,
       });
       await deliverFollowup(
         id,
@@ -2142,6 +2186,7 @@ addWatchStreamOptions(
           previousInteractionId: parent.interaction_id,
           thinkingLevel: cfg.thinkingLevel,
           maxOutputTokens: cfg.maxOutputTokens,
+          serviceTier: cfg.serviceTier,
         },
         opts,
         cmd,
@@ -2171,9 +2216,18 @@ async function submitContinuation(target, opts) {
         : target.max_output_tokens != null
           ? target.max_output_tokens
           : undefined;
-    const cfg = resolveModelConfig({ thinkingLevel, maxOutputTokens }, target.agent ? null : model, target.agent, {
-      quiet: !!opts.quiet,
-    });
+    const serviceTier =
+      opts.tier !== undefined
+        ? opts.tier
+        : target.agent
+          ? undefined
+          : target.service_tier || gemini.DEFAULT_SERVICE_TIER;
+    const cfg = resolveModelConfig(
+      { thinkingLevel, maxOutputTokens, tier: serviceTier },
+      target.agent ? null : model,
+      target.agent,
+      { quiet: !!opts.quiet }
+    );
     const src = target.agent ? storedSources(target) : { tools: undefined, files: [], visualization: undefined };
     if (opts.dryRun) {
       emit(
@@ -2181,7 +2235,7 @@ async function submitContinuation(target, opts) {
         {
           dry_run: true,
           ...(target.agent ? { agent: target.agent } : { model }),
-          ...modelConfigJson(cfg.thinkingLevel, cfg.maxOutputTokens),
+          ...modelConfigJson(cfg.thinkingLevel, cfg.maxOutputTokens, cfg.serviceTier),
           kind: 'continuation',
           parent_id: target.id,
           previous_interaction_id: target.interaction_id,
@@ -2191,7 +2245,7 @@ async function submitContinuation(target, opts) {
         () => {
           if (target.agent) console.log(dryRunSpend(target.agent, 1, false, src));
           else {
-            const label = modelConfigLabel(cfg.thinkingLevel, cfg.maxOutputTokens);
+            const label = modelConfigLabel(cfg.thinkingLevel, cfg.maxOutputTokens, cfg.serviceTier);
             console.log(`Would continue ${target.id} on ${model}${label}. Nothing submitted (--dry-run).`);
           }
         }
@@ -2219,6 +2273,7 @@ async function submitContinuation(target, opts) {
       previousInteractionId: target.interaction_id,
       thinkingLevel: cfg.thinkingLevel,
       maxOutputTokens: cfg.maxOutputTokens,
+      serviceTier: cfg.serviceTier,
       ...sourceColumns(src),
     });
     const r = await gemini.submit(rootPrompt, {
@@ -2231,6 +2286,7 @@ async function submitContinuation(target, opts) {
       continuationToken: target.continuation_token,
       thinkingLevel: cfg.thinkingLevel,
       maxOutputTokens: cfg.maxOutputTokens,
+      serviceTier: cfg.serviceTier,
       ...sourceArgs(src),
     });
     recordSubmitResult(id, r, target);
@@ -2267,6 +2323,7 @@ addWatchStreamOptions(
           model: opts.model,
           thinkingLevel: opts.thinkingLevel,
           maxOutputTokens: opts.maxOutputTokens,
+          tier: opts.tier,
           yes: opts.yes,
           stream: opts.stream,
         });
@@ -2757,6 +2814,7 @@ function makeStreamHooks(id, printer, json, extraHooks) {
       store.setInteraction(id, info.interactionId, info.status, {
         ...(info.environmentId ? { environment_id: info.environmentId } : {}),
         ...(info.lastEventId ? { last_event_id: info.lastEventId } : {}),
+        ...(info.observedServiceTier ? { observed_service_tier: info.observedServiceTier } : {}),
       });
       if (e.onCreated) e.onCreated(info);
     },
@@ -2936,6 +2994,7 @@ async function watchTask(task, intervalMs, json, opts) {
         model: opts.model,
         thinkingLevel: opts.thinkingLevel,
         maxOutputTokens: opts.maxOutputTokens,
+        tier: opts.tier,
         yes: opts.yes,
         quiet: true,
       });
@@ -3462,9 +3521,11 @@ program
 function summarizeTokenSpend(usageRows) {
   const overall = { tasks: 0, ...emptyUsageTotals() };
   const byModel = new Map();
+  const byTier = new Map();
   let pricedTasks = 0;
   let unpricedTasks = 0;
   let totalUsd = 0;
+  let downgradedPriorityTasks = 0;
 
   for (const row of usageRows || []) {
     const usage = gemini.normalizeUsage(row.usage);
@@ -3475,9 +3536,18 @@ function summarizeTokenSpend(usageRows) {
     // Deep Research is billed per task in estimated_spend, not per token.
     if (row.agent && !gemini.isAntigravityAgent(row.agent)) continue;
 
-    const effectiveModel = row.agent ? row.agent_model || gemini.DEFAULT_MODEL : row.model || gemini.DEFAULT_MODEL;
-    const cost = gemini.estimateTokenCost(effectiveModel, row.usage);
-    const price = gemini.modelTokenPrice(effectiveModel);
+    const effectiveModel = row.agent
+      ? row.agent_model || gemini.ANTIGRAVITY_MODELS[0]
+      : row.model || gemini.DEFAULT_MODEL;
+    const requestedTier = gemini.normalizeServiceTier(row.service_tier) || 'standard';
+    const observedTier = gemini.normalizeServiceTier(row.observed_service_tier) || null;
+    const effectiveTier = observedTier || requestedTier;
+    if (requestedTier === 'priority' && observedTier && observedTier !== 'priority') {
+      downgradedPriorityTasks += 1;
+    }
+
+    const cost = gemini.estimateTokenCost(effectiveModel, row.usage, undefined, effectiveTier);
+    const price = gemini.modelTokenPrice(effectiveModel, undefined, effectiveTier);
     const stripped = String(effectiveModel).replace(/^models\//, '');
     const dep = gemini.DEPRECATED_AGENT_MODELS && gemini.DEPRECATED_AGENT_MODELS[stripped];
     const modelKey = (cost && cost.model) || (dep && dep.replacement) || stripped;
@@ -3493,12 +3563,24 @@ function summarizeTokenSpend(usageRows) {
         free_tier: cost ? cost.free_tier : price ? price.freeTier : null,
       };
       byModel.set(modelKey, entry);
+    } else if (entry.free_tier === true && ((cost && cost.free_tier === false) || (price && price.freeTier === false))) {
+      entry.free_tier = false;
     }
     entry.tasks += 1;
     addUsageTotals(entry, usage);
+
+    let tierEntry = byTier.get(effectiveTier);
+    if (!tierEntry) {
+      tierEntry = { tier: effectiveTier, tasks: 0, pricedTasks: 0, usd: 0 };
+      byTier.set(effectiveTier, tierEntry);
+    }
+    tierEntry.tasks += 1;
+
     if (cost) {
       entry.pricedTasks += 1;
       entry.usd += cost.usd;
+      tierEntry.pricedTasks += 1;
+      tierEntry.usd += cost.usd;
       pricedTasks += 1;
       totalUsd += cost.usd;
     } else {
@@ -3521,11 +3603,22 @@ function summarizeTokenSpend(usageRows) {
       free_tier: m.free_tier,
     }));
 
+  const hasNonStandardTier = [...byTier.keys()].some((t) => t !== 'standard');
+  const tiers = [...byTier.values()]
+    .sort((a, b) => a.tier.localeCompare(b.tier))
+    .map((t) => ({
+      tier: t.tier,
+      tasks: t.tasks,
+      estimated_usd: t.pricedTasks ? Number(t.usd.toFixed(6)) : null,
+    }));
+
   const token_spend = models.length
     ? {
         estimated_usd: pricedTasks ? Number(totalUsd.toFixed(6)) : null,
         priced_tasks: pricedTasks,
         unpriced_tasks: unpricedTasks,
+        ...(hasNonStandardTier || downgradedPriorityTasks ? { by_tier: tiers } : {}),
+        ...(downgradedPriorityTasks ? { downgraded_priority_tasks: downgradedPriorityTasks } : {}),
         by_model: models,
       }
     : null;
@@ -3601,8 +3694,12 @@ program
         }
         if (token_spend) {
           const parts = [];
+          const hasTiers = Boolean(token_spend.by_tier && token_spend.by_tier.some((t) => t.tier !== 'standard'));
+          const rateLabel = hasTiers
+            ? 'tier-adjusted paid rates: flex 0.5x, priority 1.8x, standard 1.0x'
+            : 'standard paid-tier rates';
           if (token_spend.estimated_usd != null) {
-            parts.push(`$${token_spend.estimated_usd.toFixed(6)} across ${token_spend.priced_tasks} priced task(s) (standard paid-tier rates)`);
+            parts.push(`$${token_spend.estimated_usd.toFixed(6)} across ${token_spend.priced_tasks} priced task(s) (${rateLabel})`);
           } else {
             parts.push('unknown');
           }
@@ -3612,6 +3709,17 @@ program
             const usdText = m.estimated_usd != null ? `$${m.estimated_usd.toFixed(6)}` : 'unpriced';
             const tier = m.free_tier === true ? ' (free tier available)' : '';
             console.log(`  ${m.model.padEnd(24)} ${String(m.tasks).padStart(3)} task(s)  ${m.total_tokens} tok  ${usdText}${tier}`);
+          }
+          if (token_spend.by_tier && token_spend.by_tier.length) {
+            const tierSummary = token_spend.by_tier
+              .map((t) => `${t.tier}: ${t.tasks} task(s)${t.estimated_usd != null ? ` ($${t.estimated_usd.toFixed(6)})` : ''}`)
+              .join(', ');
+            console.log(`  Service tiers: ${tierSummary}`);
+          }
+          if (token_spend.downgraded_priority_tasks) {
+            console.log(
+              `  Note: ${token_spend.downgraded_priority_tasks} priority task(s) downgraded to standard via x-gemini-service-tier (billed at 1.0x standard rates).`
+            );
           }
         }
         if (cost_quantiles && cost_quantiles.by_target.length) {
