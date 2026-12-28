@@ -7,6 +7,48 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-12-28
+
+### Changed
+
+- **Gemini Helium default model (`gemini.js`, `index.js`, `README.md`).**
+  - Rolled `DEFAULT_MODEL` forward from `gemini-4-hydrogen` to `gemini-helium`
+    (still overridable via `GEMCATCH_MODEL` and `-m/--model`). Left
+    `ANTIGRAVITY_MODELS` unchanged (`gemini-4-hydrogen` remains the Antigravity
+    default).
+  - Updated `validateThinkingLevel()` so `gemini-helium` accepts all five
+    thinking levels (`minimal`, `low`, `medium`, `high`, `xhigh`) while keeping
+    existing validation rules on `gemini-4-hydrogen`, `gemini-4-carbon`, and
+    `gemini-3.8-flash`.
+
+### Added
+
+- **Gemini Helium token pricing (`gemini.js`).**
+  - Added `gemini-helium` to `MODEL_TOKEN_PRICES` (`$1.50` input, `$7.50`
+    output, `$0.075` cached per 1M tokens, `freeTier: true`).
+- **Flex and Priority inference service tiers (`gemini.js`, `db.js`, `index.js`, `test-offline.js`).**
+  - Added `--tier <standard|flex|priority>` (and `GEMCATCH_SERVICE_TIER`) across
+    `research`, `batch`, `followup`, and `continue` (`continue` inherits
+    `parent.service_tier` unless explicitly overridden).
+  - Added `SERVICE_TIERS`, `SERVICE_TIER_MULTIPLIERS`, `DEFAULT_SERVICE_TIER`,
+    and `validateServiceTier()` (`BAD_SERVICE_TIER`), rejecting unknown tiers
+    and non-standard tiers on `--agent` runs before spend confirmation.
+  - Updated `buildCreateBody()` to send `service_tier` only for `flex` and
+    `priority` (omitting it for `standard`/unset so plain requests stay
+    byte-identical), and preserved Flex's no-surprise-charge contract on 503/429
+    retries.
+  - Added additive nullable SQLite columns `service_tier` and
+    `observed_service_tier` (`tasks` upgrades in place from v0.13.0 stores),
+    capturing `x-gemini-service-tier` headers on REST responses and
+    `response.service_tier` on SDK responses into `shape().observedServiceTier`.
+  - Applied exact tier multipliers in `modelTokenPrice()` and
+    `estimateTokenCost()` (`flex` 0.5x with `freeTier: false`, `priority` 1.8x
+    with `freeTier: false`, `standard` 1.0x), billed `resolveTaskCostUsd()` from
+    `observed_service_tier || service_tier` so Priority runs downgraded to
+    `standard` bill at 1.0x, isolated `service_tier` in `computeContentKey()`,
+    and surfaced tier-adjusted spend and Priority downgrade notices in
+    `gemcatch stats` and `--dry-run`.
+
 ## [0.13.0] - 2026-12-20
 
 ### Added
