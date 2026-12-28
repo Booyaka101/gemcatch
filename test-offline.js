@@ -59,6 +59,7 @@ const sseRequests = [];
 const envDownloadRequests = [];
 const envCreateRequests = [];
 const envUploadRequests = [];
+const flex503Counts = new Map();
 const interactions = new Map(); // id -> {status, pollsLeft, text, model, system, agent, deleted}
 const envFiles = new Map(); // envId -> { files?: Record<string, Buffer|string>, rawTar?: Buffer }
 // Every create body exactly as it arrived, for the byte-level snapshots.
@@ -442,6 +443,21 @@ const server = http.createServer((req, res) => {
           );
         }
       }
+      if (body.service_tier !== undefined) {
+        assert(body.model, 'service_tier applies to model runs, not agent runs');
+        assert(['standard', 'flex', 'priority'].includes(body.service_tier), `valid service_tier: ${body.service_tier}`);
+      }
+      if (/FLEX503/.test(prompt)) {
+        const seen = flex503Counts.get(prompt) || 0;
+        flex503Counts.set(prompt, seen + 1);
+        if (seen < 2) {
+          return send(
+            503,
+            { error: { code: 503, message: 'Flex inference capacity temporarily shed.' } },
+            { 'Retry-After': '0' }
+          );
+        }
+      }
       // A continuation names the interaction it follows. One the server can no
       // longer resolve -- dropped after the retention window -- is a 404, which
       // is exactly what an approve/followup of an expired turn must not walk into.
@@ -559,6 +575,9 @@ const server = http.createServer((req, res) => {
         // CHART: the report comes back with a chart, and a draft with another.
         chart: /CHART/.test(prompt),
         jpeg: /JPEGCHART/.test(prompt),
+        serviceTier: body.service_tier || null,
+        downgradeToStandard: /DOWNGRADE_STANDARD/.test(prompt),
+        bigUsage1M: /USAGE_1M/.test(prompt),
       };
       interactions.set(id, itObj);
       if (body.stream === true && sseMode) {
@@ -664,7 +683,12 @@ const server = http.createServer((req, res) => {
         );
         return sseSend(events);
       }
-      send(200, { id, status: initStatus, ...(environmentId ? { environment_id: environmentId } : {}) });
+      const tierHeaders = itObj.downgradeToStandard
+        ? { 'x-gemini-service-tier': 'standard' }
+        : itObj.serviceTier
+          ? { 'x-gemini-service-tier': itObj.serviceTier }
+          : undefined;
+      send(200, { id, status: initStatus, ...(environmentId ? { environment_id: environmentId } : {}) }, tierHeaders);
     });
     return;
   }
@@ -902,18 +926,29 @@ From ${cited}.`;
     // No output_text on REST: text must be recovered from steps. The real API
     // interleaves the echoed prompt and the model's reasoning with the answer,
     // so the mock does too -- only the model_output text may come back.
-    return send(200, {
-      id: idPart,
-      status: 'completed',
-      ...(it.previousInteractionId ? { previous_interaction_id: it.previousInteractionId } : {}),
-      ...(it.generationConfig ? { generation_config: it.generationConfig } : {}),
-      usage: { total_tokens: 42 },
-      steps: [
-        { type: 'user_input', content: [{ type: 'text', text: it.prompt || 'echoed prompt' }] },
-        { type: 'thought', signature: 'redacted' },
-        { type: 'model_output', content: { parts: [{ text: it.text }] } },
-      ],
-    });
+    const getTierHeaders = it.downgradeToStandard
+      ? { 'x-gemini-service-tier': 'standard' }
+      : it.serviceTier
+        ? { 'x-gemini-service-tier': it.serviceTier }
+        : undefined;
+    return send(
+      200,
+      {
+        id: idPart,
+        status: 'completed',
+        ...(it.previousInteractionId ? { previous_interaction_id: it.previousInteractionId } : {}),
+        ...(it.generationConfig ? { generation_config: it.generationConfig } : {}),
+        usage: it.bigUsage1M
+          ? { input_tokens: 1000000, output_tokens: 1000000, total_tokens: 2000000 }
+          : { total_tokens: 42 },
+        steps: [
+          { type: 'user_input', content: [{ type: 'text', text: it.prompt || 'echoed prompt' }] },
+          { type: 'thought', signature: 'redacted' },
+          { type: 'model_output', content: { parts: [{ text: it.text }] } },
+        ],
+      },
+      getTierHeaders
+    );
   }
   send(405, { error: { code: 405, message: 'method not allowed' } });
 });
@@ -1224,8 +1259,8 @@ async function submit(prompt, args, extra) {
 
   // ---- default model ----
   const dflt = JSON.parse(await out(['research', 'default model', '--json']));
-  assert.strictEqual(interactions.get(dflt.interaction_id).model, 'gemini-4-hydrogen', 'default model');
-  ok('default model is gemini-4-hydrogen (GA since 2026-11-12)');
+  assert.strictEqual(interactions.get(dflt.interaction_id).model, 'gemini-helium', 'default model');
+  ok('default model is gemini-helium (GA since 2026-12-18)');
 
   // ---- stdin + --file ----
   const viaStdin = idOf(await out(['research', '-'], { stdin: 'prompt from stdin' }));
@@ -2302,7 +2337,7 @@ async function submit(prompt, args, extra) {
     await cli(['research', 'plain agent question', '--agent', 'deep-research', '--yes'], { env: snapEnv });
     assert.strictEqual(
       sentFor('plain model question').raw,
-      '{"model":"gemini-4-hydrogen","input":"plain model question","background":true}'
+      '{"model":"gemini-helium","input":"plain model question","background":true}'
     );
     assert.strictEqual(
       sentFor('plain agent question').raw,
@@ -2986,7 +3021,7 @@ async function submit(prompt, args, extra) {
     );
     assert(
       /Attachments: .*sample\.pptx \(inline, 1 KB, pages 1-10\)/.test(deckDry) &&
-        /Would submit to gemini-4-hydrogen \(thinking: high\)/.test(deckDry),
+        /Would submit to gemini-helium \(thinking: high\)/.test(deckDry),
       deckDry
     );
     assert.strictEqual(taskCount(v07Env.GEMCATCH_HOME), 0, 'model dry-run writes nothing');
@@ -2997,7 +3032,7 @@ async function submit(prompt, args, extra) {
         { env: v07Env }
       )
     );
-    assert.strictEqual(deckDryJson.model, 'gemini-4-hydrogen');
+    assert.strictEqual(deckDryJson.model, 'gemini-helium');
     assert.strictEqual(deckDryJson.thinking_level, 'high');
     assert.deepStrictEqual(deckDryJson.attachments[0].processing, {
       type: 'static',
@@ -3012,7 +3047,7 @@ async function submit(prompt, args, extra) {
     assert(deckId, `model-run --attach should submit: ${deckRun.stdout}`);
     sent = sentFor('Summarize deck risks').json;
     assert.deepStrictEqual(sent, {
-      model: 'gemini-4-hydrogen',
+      model: 'gemini-helium',
       input: [
         { type: 'text', text: 'Summarize deck risks' },
         {
@@ -3026,7 +3061,7 @@ async function submit(prompt, args, extra) {
       generation_config: { thinking_level: 'high' },
     });
     const deckRow = qget(v07Env.GEMCATCH_HOME, 'SELECT model, agent, thinking_level, attachments_json FROM tasks WHERE id = ?', deckId);
-    assert.strictEqual(deckRow.model, 'gemini-4-hydrogen');
+    assert.strictEqual(deckRow.model, 'gemini-helium');
     assert.strictEqual(deckRow.agent, null);
     assert.strictEqual(deckRow.thinking_level, 'high');
     assert.deepStrictEqual(JSON.parse(deckRow.attachments_json)[0].processing, {
@@ -3047,7 +3082,7 @@ async function submit(prompt, args, extra) {
       { env: v07Env }
     );
     sent = sentFor('multi slice model').json;
-    assert.strictEqual(sent.model, 'gemini-4-hydrogen');
+    assert.strictEqual(sent.model, 'gemini-helium');
     assert.deepStrictEqual(sent.input[1].processing, { type: 'static', page_options: { start_page: 3, end_page: 3 } });
     assert.deepStrictEqual(sent.input[2].processing, {
       type: 'static',
@@ -3072,7 +3107,7 @@ async function submit(prompt, args, extra) {
     assert.strictEqual(uploads.size - mBatchUploadsBefore, 1, 'model batch uploads once');
     for (const p of ['mbatch one', 'mbatch two']) {
       sent = sentFor(p).json;
-      assert.strictEqual(sent.model, 'gemini-4-hydrogen');
+      assert.strictEqual(sent.model, 'gemini-helium');
       assert.deepStrictEqual(sent.generation_config, { thinking_level: 'medium' });
       assert.deepStrictEqual(sent.input[1].processing, {
         type: 'static',
@@ -3103,7 +3138,7 @@ async function submit(prompt, args, extra) {
       [['--attach', sheetXlsx, '--cells', 'Z1:A1'], /inverted/],
       [['--pages', '1-2', '--attach', smallPdf, '--attach', q4Deck], /applies to the --attach before it/],
       [['--attach', smallPdf, '--pages', '1-2', '--pages', '3-4'], /given twice/],
-      [['--thinking-level', 'minimal'], /minimal is not supported on gemini-4-hydrogen/],
+      [['-m', 'gemini-4-hydrogen', '--thinking-level', 'minimal'], /minimal is not supported on gemini-4-hydrogen/],
       [['-m', 'gemini-4-carbon', '--thinking-level', 'minimal'], /minimal is not supported on gemini-4-carbon/],
       [['-m', 'gemini-3.8-flash', '--thinking-level', 'minimal'], /minimal is not supported on gemini-3\.8-flash/],
       [['--agent', 'deep-research', '--yes', '--thinking-level', 'high'], /--thinking-level applies to model runs/],
@@ -3171,15 +3206,15 @@ async function submit(prompt, args, extra) {
 
     // Dry-run on completed report
     const fuDry = await out(['followup', fuReportId, 'Focus only on EMEA margins', '--thinking-level', 'xhigh', '--dry-run'], { env: fuEnv });
-    assert(/Would submit follow-up on .* to gemini-4-hydrogen \(thinking: xhigh\)/.test(fuDry), fuDry);
+    assert(/Would submit follow-up on .* to gemini-helium \(thinking: xhigh\)/.test(fuDry), fuDry);
     const fuDryJson = JSON.parse(
       await out(['followup', fuReportId, 'Focus only on EMEA margins', '--dry-run', '--json'], { env: fuEnv })
     );
     assert.strictEqual(fuDryJson.kind, 'followup');
     assert.strictEqual(fuDryJson.parent_id, fuReportId);
-    assert.strictEqual(fuDryJson.model, 'gemini-4-hydrogen');
+    assert.strictEqual(fuDryJson.model, 'gemini-helium');
 
-    // Follow-up directly on report (no -m -> defaults to gemini-4-hydrogen since report has no model)
+    // Follow-up directly on report (no -m -> defaults to gemini-helium since report has no model)
     const fu1Run = await cli(['followup', fuReportId, 'Focus only on EMEA margins', '-w'], { env: fuEnv });
     assert.strictEqual(fu1Run.stdout.trim(), ANSWER);
     const fu1Row = qget(fuEnv.GEMCATCH_HOME, "SELECT * FROM tasks WHERE prompt = 'Focus only on EMEA margins'");
@@ -3187,12 +3222,12 @@ async function submit(prompt, args, extra) {
     assert.strictEqual(fu1Row.kind, 'followup');
     assert.strictEqual(fu1Row.parent_id, fuReportId);
     assert.strictEqual(fu1Row.previous_interaction_id, repRow.interaction_id);
-    assert.strictEqual(fu1Row.model, 'gemini-4-hydrogen');
+    assert.strictEqual(fu1Row.model, 'gemini-helium');
     assert.strictEqual(fu1Row.agent, null);
     assert.strictEqual(fu1Row.tag, 'fu');
     sent = sentFor('Focus only on EMEA margins').json;
     assert.deepStrictEqual(sent, {
-      model: 'gemini-4-hydrogen',
+      model: 'gemini-helium',
       input: 'Focus only on EMEA margins',
       background: true,
       previous_interaction_id: repRow.interaction_id,
@@ -4185,7 +4220,11 @@ async function submit(prompt, args, extra) {
                 };
               })();
             }
-            return { id, status: 'in_progress' };
+            return {
+              id,
+              status: 'in_progress',
+              ...(body.service_tier ? { service_tier: /SDK_DOWNGRADE/.test(prompt) ? 'standard' : body.service_tier } : {}),
+            };
           },
           get: async (id, params) => {
             const s = sdkState.get(id);
@@ -4229,7 +4268,15 @@ async function submit(prompt, args, extra) {
               };
             }
             // The SDK synthesises output_text; return one so shape() prefers it.
-            return { id, status: 'completed', output_text: ANSWER, usage: { total_tokens: 7 } };
+            return {
+              id,
+              status: 'completed',
+              output_text: ANSWER,
+              usage: { total_tokens: 7 },
+              ...(s.body && s.body.service_tier
+                ? { service_tier: /SDK_DOWNGRADE/.test(String(s.input || '')) ? 'standard' : s.body.service_tier }
+                : {}),
+            };
           },
         };
         this.files = {
@@ -4335,6 +4382,13 @@ async function submit(prompt, args, extra) {
     assert.strictEqual(sp.status, 'completed');
     assert.strictEqual(sp.text, AGENT_ANSWER, 'the SDK agent run yields only the final-step report');
     assert.deepStrictEqual(sp.citations, AGENT_CITATIONS, 'citations survive the SDK path');
+
+    // SDK service_tier passthrough and observedServiceTier capture (including downgrade)
+    const sTier = await sdk.submit('SDK_DOWNGRADE prio', { model: 'gemini-helium', serviceTier: 'priority' });
+    assert.strictEqual(sdkState.get(sTier.interactionId).body.service_tier, 'priority');
+    assert.strictEqual(sTier.observedServiceTier, 'standard', 'SDK response.service_tier downgrade captured');
+    const pTier = await sdk.poll(sTier.interactionId);
+    assert.strictEqual(pTier.observedServiceTier, 'standard', 'SDK poll response.service_tier captured');
 
     // The Files API through the SDK: path and mime handed over, PROCESSING
     // waited out, and the uri and expiry read off the File it settles on.
@@ -5559,10 +5613,14 @@ async function submit(prompt, args, extra) {
     assert(/gemini-4-hydrogen.*5 run\(s\).*p50 \$0\.090000.*p90 \$0\.228000.*p95 \$0\.264000/.test(qStatsHuman), qStatsHuman);
 
     // Pre-flight --dry-run (model + agent) and spend confirmation show empirical quantiles
-    const modelDryQ = await out(['research', 'fresh estimate check', '--dry-run'], { env: { GEMCATCH_HOME: qHome } });
+    const modelDryQ = await out(['research', 'fresh estimate check', '-m', 'gemini-4-hydrogen', '--dry-run'], {
+      env: { GEMCATCH_HOME: qHome },
+    });
     assert(/Empirical cost \(5 completed run\(s\) on gemini-4-hydrogen\): p50 \$0\.090000/.test(modelDryQ), modelDryQ);
     const modelDryQJson = JSON.parse(
-      await out(['research', 'fresh estimate check', '--dry-run', '--json'], { env: { GEMCATCH_HOME: qHome } })
+      await out(['research', 'fresh estimate check', '-m', 'gemini-4-hydrogen', '--dry-run', '--json'], {
+        env: { GEMCATCH_HOME: qHome },
+      })
     );
     assert.strictEqual(modelDryQJson.empirical_cost_quantiles.usd.p95, 0.264);
     const agentDryQ = await out(['research', 'fresh dr check', '--agent', 'deep-research', '--dry-run'], {
@@ -5837,6 +5895,313 @@ async function submit(prompt, args, extra) {
     } finally {
       citationServer.close();
     }
+  }
+
+  // ---- v0.14.0: Gemini Helium default, full thinking/pricing support, and Flex/Priority service tiers ----
+  {
+    const geminiMod = require('./gemini');
+
+    // (1) Model catalog, thinking levels, service tier validation, and pricing unit tests
+    assert.strictEqual(geminiMod.DEFAULT_MODEL, 'gemini-helium', 'DEFAULT_MODEL rolled forward to gemini-helium');
+    assert(!geminiMod.ANTIGRAVITY_MODELS.includes('gemini-helium'), 'ANTIGRAVITY_MODELS remains unchanged');
+    assert.deepStrictEqual(geminiMod.SERVICE_TIERS, ['standard', 'flex', 'priority']);
+    assert.deepStrictEqual(geminiMod.MODEL_TOKEN_PRICES['gemini-helium'], {
+      input: 1.5,
+      output: 7.5,
+      cached: 0.075,
+      freeTier: true,
+    });
+
+    // Gemini Helium accepts all five thinking levels
+    for (const lvl of ['minimal', 'low', 'medium', 'high', 'xhigh']) {
+      assert.strictEqual(geminiMod.validateThinkingLevel(lvl, 'gemini-helium'), lvl);
+      assert.strictEqual(geminiMod.validateThinkingLevel(lvl, 'models/gemini-helium'), lvl);
+      assert.strictEqual(geminiMod.validateThinkingLevel(lvl, undefined), lvl);
+    }
+    // Older models retain their exact thinking constraints and error messages name gemini-helium
+    assert.strictEqual(geminiMod.validateThinkingLevel('xhigh', 'gemini-4-hydrogen'), 'xhigh');
+    assert.throws(() => geminiMod.validateThinkingLevel('minimal', 'gemini-4-hydrogen'), /gemini-4-hydrogen.*gemini-helium/);
+    assert.throws(() => geminiMod.validateThinkingLevel('minimal', 'gemini-4-carbon'), /gemini-4-carbon.*gemini-helium/);
+    assert.throws(() => geminiMod.validateThinkingLevel('xhigh', 'gemini-4-carbon'), /gemini-4-carbon.*gemini-helium/);
+
+    // Service tier validation unit checks
+    assert.strictEqual(geminiMod.validateServiceTier(undefined, null), undefined);
+    assert.strictEqual(geminiMod.validateServiceTier('standard', null), 'standard');
+    assert.strictEqual(geminiMod.validateServiceTier('flex', null), 'flex');
+    assert.strictEqual(geminiMod.validateServiceTier('PRIORITY', null), 'priority');
+    assert.strictEqual(geminiMod.validateServiceTier('standard', 'deep-research-preview-04-2026'), 'standard');
+    assert.throws(
+      () => geminiMod.validateServiceTier('turbo', null),
+      (err) => err && err.code === 'BAD_SERVICE_TIER' && /invalid --tier/.test(err.message)
+    );
+    assert.throws(
+      () => geminiMod.validateServiceTier('flex', 'deep-research-preview-04-2026'),
+      (err) => err && err.code === 'BAD_SERVICE_TIER' && /--agent/.test(err.message)
+    );
+    assert.throws(
+      () => geminiMod.validateServiceTier('priority', 'antigravity-preview-09-2026'),
+      (err) => err && err.code === 'BAD_SERVICE_TIER' && /--agent/.test(err.message)
+    );
+
+    // Tier pricing multipliers: standard 1.0x, flex 0.5x (freeTier: false), priority 1.8x (freeTier: false)
+    const pStd = geminiMod.modelTokenPrice('gemini-helium', undefined, 'standard');
+    assert.strictEqual(pStd.input, 1.5);
+    assert.strictEqual(pStd.output, 7.5);
+    assert.strictEqual(pStd.cached, 0.075);
+    assert.strictEqual(pStd.freeTier, true);
+    const pFlex = geminiMod.modelTokenPrice('gemini-helium', undefined, 'flex');
+    assert.strictEqual(pFlex.input, 0.75);
+    assert.strictEqual(pFlex.output, 3.75);
+    assert.strictEqual(pFlex.cached, 0.0375);
+    assert.strictEqual(pFlex.freeTier, false);
+    const pPrio = geminiMod.modelTokenPrice('gemini-helium', undefined, 'priority');
+    assert.strictEqual(pPrio.input, 2.7);
+    assert.strictEqual(pPrio.output, 13.5);
+    assert.strictEqual(pPrio.cached, 0.135);
+    assert.strictEqual(pPrio.freeTier, false);
+
+    const usage1M = { input_tokens: 1000000, output_tokens: 1000000, total_tokens: 2000000 };
+    assert.strictEqual(geminiMod.estimateTokenCost('gemini-helium', usage1M, undefined, 'standard').usd, 9);
+    assert.strictEqual(geminiMod.estimateTokenCost('gemini-helium', usage1M, undefined, 'flex').usd, 4.5);
+    assert.strictEqual(geminiMod.estimateTokenCost('gemini-helium', usage1M, undefined, 'priority').usd, 16.2);
+
+    // resolveTaskCostUsd honors observed_service_tier over requested service_tier
+    assert.strictEqual(
+      geminiMod.resolveTaskCostUsd({
+        model: 'gemini-helium',
+        service_tier: 'priority',
+        observed_service_tier: 'standard',
+        usage: JSON.stringify(usage1M),
+      }),
+      9
+    );
+    assert.strictEqual(
+      geminiMod.resolveTaskCostUsd({
+        model: 'gemini-helium',
+        service_tier: 'flex',
+        observed_service_tier: null,
+        usage: JSON.stringify(usage1M),
+      }),
+      4.5
+    );
+
+    // buildCreateBody sets service_tier only for flex/priority, omitting standard/unset
+    assert(!('service_tier' in geminiMod.buildCreateBody('plain', {})), 'unset tier omitted');
+    assert(!('service_tier' in geminiMod.buildCreateBody('plain', { serviceTier: 'standard' })), 'standard tier omitted');
+    assert.strictEqual(geminiMod.buildCreateBody('flex prompt', { serviceTier: 'flex' }).service_tier, 'flex');
+    assert.strictEqual(geminiMod.buildCreateBody('prio prompt', { serviceTier: 'priority' }).service_tier, 'priority');
+
+    // computeContentKey separates flex vs priority vs standard, while normalizing standard === unset
+    const ckUnset = geminiMod.computeContentKey({ prompt: 'tier key test', model: 'gemini-helium' });
+    const ckStd = geminiMod.computeContentKey({ prompt: 'tier key test', model: 'gemini-helium', serviceTier: 'standard' });
+    const ckFlex = geminiMod.computeContentKey({ prompt: 'tier key test', model: 'gemini-helium', serviceTier: 'flex' });
+    const ckPrio = geminiMod.computeContentKey({ prompt: 'tier key test', model: 'gemini-helium', serviceTier: 'priority' });
+    assert.strictEqual(ckUnset, ckStd, 'standard and unset produce identical content_key');
+    assert.notStrictEqual(ckFlex, ckStd, 'flex and standard have distinct content_key');
+    assert.notStrictEqual(ckPrio, ckStd, 'priority and standard have distinct content_key');
+    assert.notStrictEqual(ckFlex, ckPrio, 'flex and priority have distinct content_key');
+    ok('gemini-helium default, 5 thinking levels, service_tier validation/multipliers, and content_key isolation unit tests verified');
+
+    // (2) Worked example --dry-run (exact stdout + JSON) & CLI validation
+    const v14Home = path.join(HOME, 'v014-cli');
+    const v14Env = { GEMCATCH_HOME: v14Home, GEMCATCH_MODEL: '' };
+    const workedDry = await out(
+      ['research', 'Compare SQLite WAL and rollback journals', '--thinking-level', 'minimal', '--tier', 'flex', '--dry-run'],
+      { env: v14Env }
+    );
+    assert.strictEqual(
+      workedDry.trim(),
+      'Would submit to gemini-helium (thinking: minimal, tier: flex, 50% off standard paid rates): Compare SQLite WAL and rollback journals. Nothing submitted (--dry-run).'
+    );
+    const workedDryJson = JSON.parse(
+      await out(['research', 'test', '--thinking-level', 'minimal', '--tier', 'flex', '--dry-run', '--json'], { env: v14Env })
+    );
+    assert.strictEqual(workedDryJson.model, 'gemini-helium');
+    assert.strictEqual(workedDryJson.thinking_level, 'minimal');
+    assert.strictEqual(workedDryJson.service_tier, 'flex');
+
+    // Invalid --tier and --tier with --agent fail cleanly before spend confirmation, writing 0 rows
+    const badTierCases = [
+      [['research', 'x', '--tier', 'turbo'], /invalid --tier/],
+      [['research', 'x', '--agent', 'deep-research', '--tier', 'flex'], /--tier flex applies to model runs/],
+      [['research', 'x', '--agent', 'antigravity', '--tier', 'priority'], /--tier priority applies to model runs/],
+      [['research', 'x', '-m', 'gemini-4-hydrogen', '--thinking-level', 'minimal'], /minimal is not supported on gemini-4-hydrogen/],
+      [['research', 'x', '-m', 'gemini-4-carbon', '--thinking-level', 'minimal'], /minimal is not supported on gemini-4-carbon/],
+      [['research', 'x', '-m', 'gemini-4-carbon', '--thinking-level', 'xhigh'], /xhigh is not supported on gemini-4-carbon/],
+    ];
+    for (const [args, re] of badTierCases) {
+      const err = await failOf(args, { env: v14Env });
+      assert(re.test(err.stderr), `${args.join(' ')}: ${err.stderr}`);
+    }
+    assert.strictEqual(taskCount(v14Home), 0, 'invalid tier / agent-tier combinations write zero rows');
+
+    // (3) Wire payloads: flex sends service_tier:'flex', standard omits it, GEMCATCH_SERVICE_TIER env works,
+    //     and Flex 503 retries NEVER fall back to standard
+    await cli(['research', 'helium minimal flex wire', '--thinking-level', 'minimal', '--tier', 'flex'], { env: v14Env });
+    const flexWire = sentFor('helium minimal flex wire').json;
+    assert.strictEqual(flexWire.model, 'gemini-helium');
+    assert.deepStrictEqual(flexWire.generation_config, { thinking_level: 'minimal' });
+    assert.strictEqual(flexWire.service_tier, 'flex');
+
+    await cli(['research', 'helium xhigh standard wire', '--thinking-level', 'xhigh', '--tier', 'standard'], { env: v14Env });
+    const stdWire = sentFor('helium xhigh standard wire').json;
+    assert.strictEqual(stdWire.model, 'gemini-helium');
+    assert.deepStrictEqual(stdWire.generation_config, { thinking_level: 'xhigh' });
+    assert(!('service_tier' in stdWire), 'standard tier omits service_tier on wire');
+
+    // GEMCATCH_SERVICE_TIER env var + --tier standard override
+    await cli(['research', 'env flex wire'], { env: { ...v14Env, GEMCATCH_SERVICE_TIER: 'flex' } });
+    assert.strictEqual(sentFor('env flex wire').json.service_tier, 'flex');
+    await cli(['research', 'env override std wire', '--tier', 'standard'], {
+      env: { ...v14Env, GEMCATCH_SERVICE_TIER: 'flex' },
+    });
+    assert(!('service_tier' in sentFor('env override std wire').json), '--tier standard overrides GEMCATCH_SERVICE_TIER=flex');
+
+    // Flex 503 retry contract: every retry keeps service_tier:'flex' (never falls back to standard)
+    const bodiesBeforeFlex503 = bodies.length;
+    await cli(['research', 'FLEX503 no fallback', '--tier', 'flex'], { env: v14Env });
+    const flex503Attempts = bodies
+      .slice(bodiesBeforeFlex503)
+      .map((r) => JSON.parse(r))
+      .filter((j) => j && j.input === 'FLEX503 no fallback');
+    assert.strictEqual(flex503Attempts.length, 3, 'Flex 503 retried twice before succeeding on attempt 3');
+    assert(
+      flex503Attempts.every((j) => j.service_tier === 'flex'),
+      'every Flex 503 retry preserved service_tier: "flex" (no surprise standard fallback)'
+    );
+
+    // batch --tier flex, followup --tier priority, and continue inheriting parent.service_tier (plus override)
+    await cli(['batch', '-', '--tier', 'flex', '-t', 'flexbatch'], {
+      env: v14Env,
+      stdin: 'batch flex one\nbatch flex two\n',
+    });
+    assert.strictEqual(sentFor('batch flex one').json.service_tier, 'flex');
+    assert.strictEqual(sentFor('batch flex two').json.service_tier, 'flex');
+
+    const contParentId = idOf(
+      await out(['research', 'REQCONT flex parent', '--tier', 'flex', '--max-output-tokens', '131072'], { env: v14Env })
+    );
+    await out(['watch', contParentId], { env: v14Env });
+    const contChildDry = JSON.parse(await out(['continue', contParentId, '--dry-run', '--json'], { env: v14Env }));
+    assert.strictEqual(contChildDry.service_tier, 'flex', 'continue inherits parent.service_tier');
+    const contChild = JSON.parse(await out(['continue', contParentId, '--json'], { env: v14Env }));
+    const contSent = bodies
+      .map((r) => JSON.parse(r))
+      .find((j) => j && j.continuation_token && j.service_tier === 'flex');
+    assert(contSent, 'continue sends inherited service_tier: flex on wire');
+    assert.strictEqual(
+      qget(v14Home, 'SELECT service_tier FROM tasks WHERE id = ?', contChild.id).service_tier,
+      'flex'
+    );
+    const contOverrideDry = JSON.parse(
+      await out(['continue', contParentId, '--tier', 'priority', '--dry-run', '--json'], { env: v14Env })
+    );
+    assert.strictEqual(contOverrideDry.service_tier, 'priority', 'continue --tier overrides parent.service_tier');
+    const contStdOverrideDry = JSON.parse(
+      await out(['continue', contParentId, '--tier', 'standard', '--dry-run', '--json'], { env: v14Env })
+    );
+    assert.strictEqual(contStdOverrideDry.service_tier, 'standard', 'continue --tier standard overrides parent flex');
+
+    // Followup with --tier priority
+    const fuDoneId = idOf(await out(['research', 'tier followup base'], { env: v14Env }));
+    await out(['watch', fuDoneId], { env: v14Env });
+    await cli(['followup', fuDoneId, 'tier followup child', '--tier', 'priority'], { env: v14Env });
+    assert.strictEqual(sentFor('tier followup child').json.service_tier, 'priority');
+
+    // CLI memoization cache-key isolation across tiers
+    const cacheFlex1 = JSON.parse(
+      await out(['research', 'tier cache prompt', '--tier', 'flex', '-w', '--json'], { env: v14Env })
+    );
+    assert(!cacheFlex1.cached, 'first flex run executes');
+    const cacheFlex2 = JSON.parse(
+      await out(['research', 'tier cache prompt', '--tier', 'flex', '--json'], { env: v14Env })
+    );
+    assert.strictEqual(cacheFlex2.cached, true, 'identical flex prompt hits memoization cache');
+    const cachePrio = JSON.parse(
+      await out(['research', 'tier cache prompt', '--tier', 'priority', '--json'], { env: v14Env })
+    );
+    assert(!cachePrio.cached, 'priority run does not collide with flex cache hit');
+    const cacheStd = JSON.parse(await out(['research', 'tier cache prompt', '--json'], { env: v14Env }));
+    assert(!cacheStd.cached, 'standard run does not collide with flex/priority cache hits');
+    ok('CLI --tier (research, batch, followup, continue inheritance, GEMCATCH_SERVICE_TIER, Flex 503 contract, cache isolation) verified');
+
+    // (4) Worked example stats: Flex 0.5x ($4.50), Priority 1.8x ($16.20), and Priority downgraded to standard ($9.00)
+    const flexStatsHome = path.join(HOME, 'v014-flex-stats');
+    const flexStatsEnv = { GEMCATCH_HOME: flexStatsHome, GEMCATCH_MODEL: '' };
+    await out(['research', 'USAGE_1M flex worked example', '--tier', 'flex', '-w'], { env: flexStatsEnv });
+    const flexStats = JSON.parse(await out(['stats', '--json'], { env: flexStatsEnv }));
+    assert.strictEqual(flexStats.token_spend.estimated_usd, 4.5, 'Flex 1M in + 1M out on helium === $4.50');
+    assert.strictEqual(flexStats.cost_quantiles.overall.usd.p50, 4.5, 'cost_quantiles reflects $4.50');
+    assert.strictEqual(flexStats.cost_quantiles.by_target[0].model, 'gemini-helium');
+    assert.strictEqual(flexStats.cost_quantiles.by_target[0].usd.p50, 4.5);
+
+    const prioStatsHome = path.join(HOME, 'v014-prio-stats');
+    const prioStatsEnv = { GEMCATCH_HOME: prioStatsHome, GEMCATCH_MODEL: '' };
+    const prioId = idOf(await out(['research', 'USAGE_1M priority full', '--tier', 'priority'], { env: prioStatsEnv }));
+    await out(['watch', prioId], { env: prioStatsEnv });
+    const prioRow = qget(prioStatsHome, 'SELECT service_tier, observed_service_tier, estimated_cost_usd FROM tasks WHERE id = ?', prioId);
+    assert.strictEqual(prioRow.service_tier, 'priority');
+    assert.strictEqual(prioRow.observed_service_tier, 'priority');
+    assert.strictEqual(prioRow.estimated_cost_usd, 16.2);
+
+    const downId = idOf(
+      await out(['research', 'USAGE_1M DOWNGRADE_STANDARD priority run', '--tier', 'priority'], { env: prioStatsEnv })
+    );
+    await out(['watch', downId], { env: prioStatsEnv });
+    const downRow = qget(prioStatsHome, 'SELECT service_tier, observed_service_tier, estimated_cost_usd FROM tasks WHERE id = ?', downId);
+    assert.strictEqual(downRow.service_tier, 'priority');
+    assert.strictEqual(downRow.observed_service_tier, 'standard');
+    assert.strictEqual(downRow.estimated_cost_usd, 9, 'downgraded priority bills at 1.0x ($9.00)');
+
+    const prioStatsJson = JSON.parse(await out(['stats', '--json'], { env: prioStatsEnv }));
+    assert.strictEqual(prioStatsJson.token_spend.estimated_usd, 25.2, '$16.20 priority + $9.00 downgraded standard');
+    assert.strictEqual(prioStatsJson.token_spend.downgraded_priority_tasks, 1);
+    assert.strictEqual(prioStatsJson.cost_quantiles.overall.usd.min, 9);
+    assert.strictEqual(prioStatsJson.cost_quantiles.overall.usd.max, 16.2);
+    const prioStatsHuman = await out(['stats'], { env: prioStatsEnv });
+    assert(/1 priority task\(s\) downgraded to standard via x-gemini-service-tier/.test(prioStatsHuman), prioStatsHuman);
+    assert(/Service tiers:/.test(prioStatsHuman), prioStatsHuman);
+    ok('Flex 0.5x ($4.50), Priority 1.8x ($16.20), and x-gemini-service-tier Priority->standard downgrade ($9.00) billing verified in DB, stats, and cost_quantiles');
+
+    // (5) v0.13.0 -> v0.14.0 additive SQLite migration
+    const v13Home = path.join(HOME, 'v013-migrate');
+    fs.mkdirSync(v13Home, { recursive: true });
+    const v13Db = new Database(path.join(v13Home, 'tasks.db'));
+    v13Db.exec(
+      "CREATE TABLE tasks (id TEXT PRIMARY KEY, prompt TEXT, interaction_id TEXT, status TEXT DEFAULT 'pending', " +
+        'result TEXT, created_at INTEGER, model TEXT, system_instruction TEXT, tag TEXT, error TEXT, usage TEXT, ' +
+        'updated_at INTEGER, agent TEXT, citations TEXT, collaborative_planning INTEGER, previous_interaction_id TEXT, ' +
+        "kind TEXT DEFAULT 'task', parent_id TEXT, tools_json TEXT, attachments_json TEXT, visualization TEXT, " +
+        'images_json TEXT, thinking_level TEXT, max_output_tokens INTEGER, continuation_token TEXT, ' +
+        'last_event_id TEXT, environment_id TEXT, agent_model TEXT, content_key TEXT, estimated_cost_usd REAL)'
+    );
+    v13Db
+      .prepare(
+        'INSERT INTO tasks (id, prompt, interaction_id, status, result, created_at, model, kind, usage, estimated_cost_usd) ' +
+          'VALUES (?,?,?,?,?,?,?,?,?,?)'
+      )
+      .run(
+        'old13001',
+        'legacy 0.13 row',
+        'int_legacy13',
+        'completed',
+        'legacy 0.13 answer',
+        Date.now() - 5000,
+        'gemini-4-hydrogen',
+        'task',
+        JSON.stringify({ input_tokens: 100000, output_tokens: 10000, total_tokens: 110000 }),
+        0.225
+      );
+    v13Db.close();
+    const v13List = JSON.parse(await out(['list', '--json'], { env: { GEMCATCH_HOME: v13Home } }));
+    assert.strictEqual(v13List.length, 1);
+    assert.strictEqual(v13List[0].id, 'old13001');
+    assert.strictEqual(v13List[0].service_tier, null);
+    assert.strictEqual(v13List[0].observed_service_tier, null);
+    const v13Stats = JSON.parse(await out(['stats', '--json'], { env: { GEMCATCH_HOME: v13Home } }));
+    assert.strictEqual(v13Stats.token_spend.estimated_usd, 0.225);
+    assert.strictEqual(v13Stats.cost_quantiles.overall.usd.p50, 0.225);
+    ok('v0.13.0 -> v0.14.0 additive schema migration preserves rows and defaults service_tier/observed_service_tier to NULL');
   }
 
   server.close();

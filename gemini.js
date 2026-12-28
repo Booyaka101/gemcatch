@@ -8,11 +8,26 @@ const { isAntigravityAgent, redactText } = require('./sources');
 const tar = require('./tar');
 
 // Free of charge on the Gemini free tier; override per-call with --model.
-// gemini-4-hydrogen went GA on 2026-11-12 with 1M context, four thinking levels
-// (low, medium, high, xhigh), and native Office/OpenDocument support.
-const DEFAULT_MODEL = process.env.GEMCATCH_MODEL || 'gemini-4-hydrogen';
+// gemini-helium went GA on 2026-12-18 with unified 1M context, five thinking
+// levels (minimal, low, medium, high, xhigh), and >40% fewer output tokens at
+// the same $1.50/$7.50 list price.
+const DEFAULT_MODEL = process.env.GEMCATCH_MODEL || 'gemini-helium';
 
-const THINKING_LEVELS = Object.freeze(['low', 'medium', 'high', 'xhigh', 'minimal']);
+const THINKING_LEVELS = Object.freeze(['minimal', 'low', 'medium', 'high', 'xhigh']);
+// Verified Gemini API inference service tiers for CreateModelInteraction.
+// 'flex' is 50% off standard paid rates (paid-tier only); 'priority' is 1.8x
+// standard paid rates and may gracefully downgrade to 'standard' (indicated via
+// the x-gemini-service-tier response header).
+const SERVICE_TIERS = Object.freeze(['standard', 'flex', 'priority']);
+const SERVICE_TIER_MULTIPLIERS = Object.freeze({
+  standard: 1,
+  flex: 0.5,
+  priority: 1.8,
+});
+const DEFAULT_SERVICE_TIER = process.env.GEMCATCH_SERVICE_TIER
+  ? String(process.env.GEMCATCH_SERVICE_TIER).trim().toLowerCase()
+  : undefined;
+
 // Verified agent_config.model values supported by antigravity-preview-09-2026.
 // gemini-4-argon was deprecated on 2026-12-15 and maps to gemini-4-carbon.
 const ANTIGRAVITY_MODELS = Object.freeze([
@@ -23,16 +38,18 @@ const ANTIGRAVITY_MODELS = Object.freeze([
   'gemini-3.6-flash',
   'gemini-3.5-flash-lite',
 ]);
+const DEFAULT_ANTIGRAVITY_MODEL = ANTIGRAVITY_MODELS[0];
 const DEPRECATED_AGENT_MODELS = Object.freeze({
   'gemini-4-argon': Object.freeze({ replacement: 'gemini-4-carbon', deprecatedOn: '2026-12-15' }),
 });
 
-// Verified standard paid-tier token pricing (USD per 1M tokens, verified 2026-12-16).
+// Verified standard paid-tier token pricing (USD per 1M tokens).
 const FLASH_2026_PRICE = Object.freeze({ input: 0.75, output: 3.75, cached: 0.075, freeTier: true });
 const FLASH_2027_PRICE = Object.freeze({ input: 1.5, output: 7.5, cached: 0.15, freeTier: true });
 const FLASH_2027_EFFECTIVE_MS = Date.parse('2027-01-01T00:00:00Z');
 
 const MODEL_TOKEN_PRICES = Object.freeze({
+  'gemini-helium': Object.freeze({ input: 1.5, output: 7.5, cached: 0.075, freeTier: true }),
   'gemini-4-carbon': Object.freeze({ input: 4.0, output: 20.0, cached: 0.2, freeTier: false }),
   'gemini-4-neon': Object.freeze({ input: 3.0, output: 15.0, cached: 0.15, freeTier: false }),
   'gemini-4-hydrogen': Object.freeze({ input: 1.5, output: 7.5, cached: 0.075, freeTier: true }),
@@ -56,7 +73,21 @@ function resolveModelId(modelId) {
   return dep ? dep.replacement : clean;
 }
 
-function modelTokenPrice(modelId, asOfDate) {
+function normalizeServiceTier(tier) {
+  if (tier === undefined || tier === null) return undefined;
+  const norm = String(tier).trim().toLowerCase();
+  return norm || undefined;
+}
+
+function effectiveServiceTier(row) {
+  if (!row || typeof row !== 'object') return 'standard';
+  return (
+    normalizeServiceTier(row.observed_service_tier || row.observedServiceTier || row.service_tier || row.serviceTier) ||
+    'standard'
+  );
+}
+
+function modelTokenPrice(modelId, asOfDate, serviceTier) {
   const resolved = resolveModelId(modelId);
   const entry = resolved ? MODEL_TOKEN_PRICES[resolved] : null;
   if (!entry) return null;
@@ -69,13 +100,17 @@ function modelTokenPrice(modelId, asOfDate) {
           ? asOfDate
           : Date.parse(String(asOfDate));
   const at = Number.isFinite(ts) ? ts : Date.now();
-  const tier = entry.effective2027 && at >= FLASH_2027_EFFECTIVE_MS ? entry.effective2027 : entry;
+  const base = entry.effective2027 && at >= FLASH_2027_EFFECTIVE_MS ? entry.effective2027 : entry;
+  const resolvedTier = normalizeServiceTier(serviceTier) || 'standard';
+  const mult = SERVICE_TIER_MULTIPLIERS[resolvedTier] ?? 1;
   return {
     model: resolved,
-    input: tier.input,
-    output: tier.output,
-    cached: tier.cached,
-    freeTier: tier.freeTier,
+    serviceTier: resolvedTier,
+    multiplier: mult,
+    input: Number((base.input * mult).toPrecision(12)),
+    output: Number((base.output * mult).toPrecision(12)),
+    cached: Number((base.cached * mult).toPrecision(12)),
+    freeTier: resolvedTier === 'standard' ? base.freeTier : false,
   };
 }
 
@@ -116,9 +151,9 @@ function normalizeUsage(raw) {
   return { input_tokens, output_tokens, thought_tokens, cached_tokens, total_tokens, has_breakdown };
 }
 
-function estimateTokenCost(modelId, rawUsage, asOfDate) {
+function estimateTokenCost(modelId, rawUsage, asOfDate, serviceTier) {
   const usage = normalizeUsage(rawUsage);
-  const price = modelTokenPrice(modelId, asOfDate);
+  const price = modelTokenPrice(modelId, asOfDate, serviceTier);
   if (!usage || !usage.has_breakdown || !price) return null;
   const uncachedInput = Math.max(0, usage.input_tokens - usage.cached_tokens);
   const input_usd = (uncachedInput / 1e6) * price.input;
@@ -127,6 +162,8 @@ function estimateTokenCost(modelId, rawUsage, asOfDate) {
   const usd = input_usd + cached_usd + output_usd;
   return {
     model: price.model,
+    service_tier: price.serviceTier,
+    multiplier: price.multiplier,
     usd,
     input_usd,
     output_usd,
@@ -224,6 +261,8 @@ function computeContentKey(spec) {
     : {
         model: resolveModelId(s.model || DEFAULT_MODEL),
       };
+  const rawTier = normalizeServiceTier(s.serviceTier !== undefined ? s.serviceTier : s.service_tier);
+  const normalizedTier = rawTier === 'flex' || rawTier === 'priority' ? rawTier : null;
   const payload = canonicalValue({
     v: 1,
     prompt: normalizePromptText(s.prompt),
@@ -232,6 +271,7 @@ function computeContentKey(spec) {
     collaborative_planning: s.collaborativePlanning === undefined ? null : Boolean(s.collaborativePlanning),
     thinking_level: s.thinkingLevel || null,
     max_output_tokens: s.maxOutputTokens == null ? null : s.maxOutputTokens,
+    service_tier: normalizedTier,
     visualization: s.visualization || null,
     environment: s.environment && s.environment !== 'remote' ? canonicalValue(s.environment) : s.environment || null,
     tools: hashToolsForKey(s.tools),
@@ -279,8 +319,8 @@ function resolveTaskCostUsd(row, asOfDate) {
   }
   if (row.agent && !isAntigravityAgent(row.agent)) return null;
   if (!row.usage) return null;
-  const effectiveModel = row.agent ? row.agent_model || DEFAULT_MODEL : row.model || DEFAULT_MODEL;
-  const est = estimateTokenCost(effectiveModel, row.usage, asOfDate);
+  const effectiveModel = row.agent ? row.agent_model || DEFAULT_ANTIGRAVITY_MODEL : row.model || DEFAULT_MODEL;
+  const est = estimateTokenCost(effectiveModel, row.usage, asOfDate, effectiveServiceTier(row));
   return est ? est.usd : null;
 }
 
@@ -289,7 +329,7 @@ function costBucketMeta(target) {
   if (t.agent) {
     const resolvedAgent = resolveAgent(t.agent);
     if (isAntigravityAgent(resolvedAgent)) {
-      const m = resolveModelId(t.agent_model || t.agentModel || DEFAULT_MODEL);
+      const m = resolveModelId(t.agent_model || t.agentModel || DEFAULT_ANTIGRAVITY_MODEL);
       return {
         key: `${resolvedAgent}:${m}`,
         label: `${resolvedAgent} (${m})`,
@@ -386,26 +426,52 @@ function lookupEmpiricalCost(rows, target, opts) {
 const MAX_OUTPUT_TOKENS_LIMIT = 1048576;
 const LONG_DECODE_THRESHOLD = 65536;
 
-// `minimal` exists only on Gemini 3.x (except 3.8 Flash), while `xhigh` is
-// supported only on gemini-4-hydrogen and gemini-4-neon. Thinking levels are a
-// generation_config field, which agent runs do not take.
+// `minimal` is supported on gemini-helium and Gemini 3.x (except 3.8 Flash),
+// while `xhigh` is supported on gemini-helium, gemini-4-hydrogen, and
+// gemini-4-neon. Thinking levels are a generation_config field, which agent
+// runs do not take.
 function validateThinkingLevel(level, model, agent) {
   if (level === undefined || level === null) return undefined;
   const bad = (message) => Object.assign(new Error(message), { code: 'BAD_THINKING_LEVEL' });
   if (agent) throw bad('--thinking-level applies to model runs, not --agent runs (the agent picks its own models)');
   if (!THINKING_LEVELS.includes(level)) {
-    throw bad(`invalid --thinking-level '${level}' (choose from: low, medium, high, xhigh, or minimal on 3.x models)`);
+    throw bad(
+      `invalid --thinking-level '${level}' (choose from: minimal, low, medium, high, xhigh; minimal requires gemini-helium or most 3.x models)`
+    );
   }
   const target = model || DEFAULT_MODEL;
-  if (level === 'minimal' && (!/^gemini-3([.-]|$)/i.test(target) || /^gemini-3\.8-flash(?:$|-)/i.test(target))) {
-    throw bad(`--thinking-level minimal is not supported on ${target} (use low, medium, high, or xhigh)`);
-  }
-  if (level === 'xhigh' && !/^gemini-4-(?:hydrogen|neon)(?:$|-)/i.test(target)) {
+  const cleanTarget = String(target).replace(/^models\//i, '');
+  const isHelium = /^gemini-helium(?:$|-)/i.test(cleanTarget);
+  if (
+    level === 'minimal' &&
+    !isHelium &&
+    (!/^gemini-3([.-]|$)/i.test(cleanTarget) || /^gemini-3\.8-flash(?:$|-)/i.test(cleanTarget))
+  ) {
     throw bad(
-      `--thinking-level xhigh is not supported on ${target} (use low, medium, or high; xhigh requires gemini-4-hydrogen or gemini-4-neon)`
+      `--thinking-level minimal is not supported on ${target} (minimal requires gemini-helium or Gemini 3.x except 3.8 Flash; use low, medium, high, or xhigh)`
+    );
+  }
+  if (level === 'xhigh' && !isHelium && !/^gemini-4-(?:hydrogen|neon)(?:$|-)/i.test(cleanTarget)) {
+    throw bad(
+      `--thinking-level xhigh is not supported on ${target} (use low, medium, or high; xhigh requires gemini-helium, gemini-4-hydrogen, or gemini-4-neon)`
     );
   }
   return level;
+}
+
+function validateServiceTier(tier, agent) {
+  if (tier === undefined || tier === null || tier === '') return undefined;
+  const bad = (message) => Object.assign(new Error(message), { code: 'BAD_SERVICE_TIER' });
+  const norm = typeof tier === 'string' ? tier.trim().toLowerCase() : String(tier);
+  if (!SERVICE_TIERS.includes(norm)) {
+    throw bad(`invalid --tier '${tier}' (choose from: ${SERVICE_TIERS.join(', ')})`);
+  }
+  if (agent && norm !== 'standard') {
+    throw bad(
+      `--tier ${norm} applies to model runs, not --agent runs (service_tier '${norm}' is unsupported on agent interactions)`
+    );
+  }
+  return norm;
 }
 
 function validateAgentModel(agentModel, agent, opts) {
@@ -769,6 +835,28 @@ function imagesOf(interaction) {
   return images;
 }
 
+function headerValue(headers, name) {
+  if (!headers) return null;
+  if (typeof headers.get === 'function') return headers.get(name);
+  if (typeof headers === 'object') {
+    const lower = name.toLowerCase();
+    for (const [k, v] of Object.entries(headers)) {
+      if (k.toLowerCase() === lower) return v;
+    }
+  }
+  return null;
+}
+
+function observedTierFrom(raw, headers) {
+  const hdr =
+    headerValue(headers, 'x-gemini-service-tier') ||
+    headerValue(raw && raw.sdkHttpResponse && raw.sdkHttpResponse.headers, 'x-gemini-service-tier');
+  const candidate = hdr || (raw && typeof raw === 'object' ? raw.service_tier || raw.serviceTier : null);
+  if (typeof candidate !== 'string') return null;
+  const norm = candidate.trim().toLowerCase();
+  return norm || null;
+}
+
 function shape(r, opts) {
   return {
     interactionId: r.id,
@@ -779,6 +867,7 @@ function shape(r, opts) {
     usage: r.usage || null,
     continuationToken: r.continuation_token || null,
     environmentId: r.environment_id || null,
+    observedServiceTier: observedTierFrom(r, opts && opts.headers),
     raw: r,
   };
 }
@@ -978,9 +1067,11 @@ async function openRestSse(url, init) {
         });
       }
     }
-    return { _nonStreamJson: Array.isArray(parsed) ? parsed[0] : parsed };
+    return { _nonStreamJson: Array.isArray(parsed) ? parsed[0] : parsed, headers: res.headers };
   }
-  return iterateSseResponse(res);
+  const iter = iterateSseResponse(res);
+  iter.headers = res.headers;
+  return iter;
 }
 
 async function restJson(url, init) {
@@ -1069,6 +1160,12 @@ function buildCreateBody(prompt, opts) {
     if (hasThinking) body.generation_config.thinking_level = o.thinkingLevel;
     if (maxOutputTokens !== undefined) body.generation_config.max_output_tokens = maxOutputTokens;
   }
+  // service_tier applies to CreateModelInteraction; omit for undefined/'standard'
+  // so standard requests stay byte-identical and Flex never auto-falls back.
+  const serviceTier = validateServiceTier(o.serviceTier, o.agent);
+  if (serviceTier === 'flex' || serviceTier === 'priority') {
+    body.service_tier = serviceTier;
+  }
   const agentModel = validateAgentModel(o.agentModel, o.agent);
   if (isAntigravityAgent(o.agent)) {
     if (o.collaborativePlanning !== undefined) {
@@ -1108,19 +1205,20 @@ function buildCreateBody(prompt, opts) {
 async function submit(prompt, opts) {
   const o = opts || {};
   const body = buildCreateBody(prompt, o);
-  let r;
+  let res;
   try {
-    r = await call(() => {
+    // Retries in call() re-send the identical body (preserving service_tier:
+    // 'flex' on 503/429 so Flex never auto-falls back to standard rates).
+    res = await call(async () => {
       const api = sdkInteractions();
-      return api
-        ? api.create(body)
-        : restJson(REST_BASE, { method: 'POST', headers: restHeaders(), body: JSON.stringify(body) });
+      if (api) return { body: await api.create(body), headers: null };
+      return restRequest(REST_BASE, { method: 'POST', headers: restHeaders(), body: JSON.stringify(body) });
     });
   } catch (err) {
     // A 400 can quote the request back; MCP header values are credentials.
     throw redactError(err, o.tools, o.attachments, environmentUrls(o.environment));
   }
-  return shape(r, { isAgent: !!o.agent });
+  return shape(res.body, { isAgent: !!o.agent, headers: res.headers });
 }
 
 const MAX_EMPTY_RECONNECTS = envNum('GEMCATCH_MAX_STREAM_RECONNECTS', 5);
@@ -1194,6 +1292,7 @@ async function consumeResumableStream({ body, interactionId, lastEventId, isAgen
   let usage = null;
   let continuationToken = null;
   let latestStatus = null;
+  let observedServiceTier = null;
   let createdNotified = Boolean(currentId);
   let emptyPasses = 0;
   const stepsByIndex = new Map();
@@ -1224,9 +1323,14 @@ async function consumeResumableStream({ body, interactionId, lastEventId, isAgen
       throw redactError(err, tools, attachments, envUrls);
     }
 
+    const streamHeaders = stream && stream.headers ? stream.headers : null;
+    const hdrTier = observedTierFrom(null, streamHeaders);
+    if (hdrTier) observedServiceTier = hdrTier;
+
     if (!stream || typeof stream[Symbol.asyncIterator] !== 'function') {
       const obj = stream && stream._nonStreamJson ? stream._nonStreamJson : stream;
-      const shaped = shape(obj || {}, { isAgent: agentFlag });
+      const shaped = shape(obj || {}, { isAgent: agentFlag, headers: streamHeaders });
+      if (shaped.observedServiceTier) observedServiceTier = shaped.observedServiceTier;
       if (shaped.interactionId) {
         currentId = shaped.interactionId;
         if (shaped.environmentId) environmentId = shaped.environmentId;
@@ -1237,11 +1341,12 @@ async function consumeResumableStream({ body, interactionId, lastEventId, isAgen
             status: shaped.status || 'in_progress',
             environmentId,
             lastEventId: cursor,
+            observedServiceTier,
           });
         }
       }
-      if (isDone(shaped.status)) return { ...shaped, lastEventId: cursor };
-      return { ...shaped, fallbackToPoll: true, lastEventId: cursor };
+      if (isDone(shaped.status)) return { ...shaped, observedServiceTier: shaped.observedServiceTier || observedServiceTier, lastEventId: cursor };
+      return { ...shaped, observedServiceTier: shaped.observedServiceTier || observedServiceTier, fallbackToPoll: true, lastEventId: cursor };
     }
 
     try {
@@ -1262,6 +1367,8 @@ async function consumeResumableStream({ body, interactionId, lastEventId, isAgen
             agentFlag = true;
           }
           if (inter.environment_id) environmentId = inter.environment_id;
+          const interTier = observedTierFrom(inter, streamHeaders);
+          if (interTier) observedServiceTier = interTier;
           latestStatus = inter.status || latestStatus || 'in_progress';
           if (h.onCreated && currentId && !createdNotified) {
             createdNotified = true;
@@ -1270,6 +1377,7 @@ async function consumeResumableStream({ body, interactionId, lastEventId, isAgen
               status: latestStatus,
               environmentId,
               lastEventId: cursor,
+              observedServiceTier,
             });
           }
           if (isDone(latestStatus)) {
@@ -1281,7 +1389,7 @@ async function consumeResumableStream({ body, interactionId, lastEventId, isAgen
                 continuationToken,
                 usage,
               }),
-              { isAgent: agentFlag }
+              { isAgent: agentFlag, headers: streamHeaders }
             );
             break;
           }
@@ -1349,7 +1457,7 @@ async function consumeResumableStream({ body, interactionId, lastEventId, isAgen
             stepsByIndex,
             { interactionId: currentId, agent: agentName, environmentId, continuationToken, usage }
           );
-          terminalResult = shape(assembled, { isAgent: agentFlag });
+          terminalResult = shape(assembled, { isAgent: agentFlag, headers: streamHeaders });
           break;
         } else if (type === 'interaction.error' || type === 'error') {
           const errNode =
@@ -1388,7 +1496,13 @@ async function consumeResumableStream({ body, interactionId, lastEventId, isAgen
       streamError = err;
     }
 
-    if (terminalResult) return { ...terminalResult, lastEventId: cursor };
+    if (terminalResult) {
+      return {
+        ...terminalResult,
+        observedServiceTier: terminalResult.observedServiceTier || observedServiceTier,
+        lastEventId: cursor,
+      };
+    }
 
     if (!currentId) {
       throw Object.assign(new Error('stream closed before an interaction id was returned'), { code: 'NETWORK' });
@@ -1511,29 +1625,27 @@ async function upload(filePath, mime) {
 }
 
 async function poll(interactionId, opts) {
-  const r = await call(() => {
+  const res = await call(async () => {
     const api = sdkInteractions();
-    return api
-      ? api.get(interactionId)
-      : restJson(`${REST_BASE}/${encodeURIComponent(interactionId)}`, {
-          method: 'GET',
-          headers: restHeaders(),
-        });
+    if (api) return { body: await api.get(interactionId), headers: null };
+    return restRequest(`${REST_BASE}/${encodeURIComponent(interactionId)}`, {
+      method: 'GET',
+      headers: restHeaders(),
+    });
   });
-  return shape(r, opts);
+  return shape(res.body, { ...(opts || {}), headers: res.headers });
 }
 
 async function cancel(interactionId, opts) {
-  const r = await call(() => {
+  const res = await call(async () => {
     const api = sdkInteractions();
-    return api
-      ? api.cancel(interactionId)
-      : restJson(`${REST_BASE}/${encodeURIComponent(interactionId)}:cancel`, {
-          method: 'POST',
-          headers: restHeaders(),
-        });
+    if (api) return { body: await api.cancel(interactionId), headers: null };
+    return restRequest(`${REST_BASE}/${encodeURIComponent(interactionId)}:cancel`, {
+      method: 'POST',
+      headers: restHeaders(),
+    });
   });
-  return shape(r, opts);
+  return shape(res.body, { ...(opts || {}), headers: res.headers });
 }
 
 async function remove(interactionId) {
@@ -1649,7 +1761,14 @@ async function downloadEnvironmentFiles(envId, opts) {
 module.exports = {
   DEFAULT_MODEL,
   THINKING_LEVELS,
+  SERVICE_TIERS,
+  SERVICE_TIER_MULTIPLIERS,
+  DEFAULT_SERVICE_TIER,
+  normalizeServiceTier,
+  effectiveServiceTier,
+  validateServiceTier,
   ANTIGRAVITY_MODELS,
+  DEFAULT_ANTIGRAVITY_MODEL,
   DEPRECATED_AGENT_MODELS,
   MODEL_TOKEN_PRICES,
   modelTokenPrice,
