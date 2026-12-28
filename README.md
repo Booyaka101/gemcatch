@@ -167,6 +167,8 @@ gemcatch daemon: polling every 300s. Store: ~/.gemcatch/tasks.db. Ctrl-C to stop
 
 It refreshes everything in flight on an interval, writes each result to SQLite the moment it lands, and stays quiet otherwise; only transitions and errors get a line. It's an ordinary foreground process: no forking, no pidfile. Leave it in a terminal, or hand it to whatever supervises long-running jobs on your machine (a systemd user unit, a launchd agent, Task Scheduler at log-on, `nohup`, `pm2`).
 
+For near-instant capture without burning polling RPM, bind the built-in push webhook receiver with `--listen 127.0.0.1:8788` (see [Native Gemini Webhooks](#native-gemini-webhooks)): verified `interaction.completed`, `interaction.failed`, `interaction.cancelled`, and `interaction.requires_action` POSTs trigger an immediate targeted refresh while the periodic polling loop stays active as a fallback safety net.
+
 **Nothing is lost if it dies.** Every poll is committed to SQLite synchronously, so killing the daemon (Ctrl-C, `kill -9`, a reboot) stops the polling and nothing else. Results it already collected are on disk, and restarting picks up where it left off.
 
 `--exit-when-idle` stops once nothing is in flight, which makes it the "collect this batch, then quit" one-liner:
@@ -211,6 +213,7 @@ flowchart LR
 | Deep Research + plan gate | `gemcatch research "..." --agent deep-research --plan` | Review, `refine`, and `approve` before paying for the full run |
 | Sandboxed coding agent | `gemcatch research "..." -a antigravity --seed ./app` | Runs in remote sandbox; download outputs via `gemcatch artifacts` |
 | Long Decode multi-hop | `gemcatch research "..." --max-output-tokens 262144` | Resumes paused hops via `gemcatch continue <id>` |
+| Push webhook collection | `gemcatch daemon --listen 127.0.0.1:8788` | Verifies HMAC-SHA256 and JWKS RS256 pushes with zero extra deps |
 | Claim & citation check | `gemcatch verify <id> --against <other>` | 4-stage DAG returning `pass`, `fail`, or `inconclusive` |
 
 <picture>
@@ -227,7 +230,7 @@ flowchart LR
   <img alt="gemcatch measured telemetry" src=".github/assets/metrics-light.svg" width="100%">
 </picture>
 
-- **21 CLI subcommands** across 7 published JS modules (`index.js`, `db.js`, `gemini.js`, `sources.js`, `status.js`, `tar.js`, `verify.js`).
+- **22 CLI subcommands** across 8 published JS modules (`index.js`, `db.js`, `gemini.js`, `sources.js`, `status.js`, `tar.js`, `verify.js`, `webhooks.js`).
 - **3 runtime dependencies**: `@google/genai`, `better-sqlite3`, and `commander`.
 - **Cross-platform CI matrix**: Node 22 and Node 24 on `ubuntu-latest`, `windows-latest`, and `macos-latest`, plus package-contents verification.
 - **Automated supply-chain guards**: `guards.yml` runs `runner-drift`, `pnpm11-ci-guard`, and `npm-script-lens` checks weekly and on every push.
@@ -241,7 +244,7 @@ flowchart LR
 
 ## Reference
 
-<details><summary><strong>Commands (21 subcommands)</strong></summary>
+<details><summary><strong>Commands (22 subcommands)</strong></summary>
 
 | Command | What it does |
 | --- | --- |
@@ -261,7 +264,8 @@ flowchart LR
 | `gemcatch verify <id>` | Verifies claims and citations through a cross-model and URL-probe DAG (`pass`, `fail`, or `inconclusive`). |
 | `gemcatch watch <id>` | Streams live thoughts over SSE (or polls with `--no-stream`/`-i`) until done, then prints the result. |
 | `gemcatch sync` | Refreshes every in-flight task in one pass. |
-| `gemcatch daemon` | Keeps polling in-flight tasks on a loop, so results are cached before they expire. |
+| `gemcatch daemon` | Polls in-flight tasks on a loop and optionally listens for verified Gemini push webhooks (`--listen`). |
+| `gemcatch webhooks <cmd>` | Manages static Gemini API project webhooks (`create`, `list`, `get`, `update`, `delete`, `rotate-secret`). |
 | `gemcatch cancel <id>` | Asks the API to stop an in-flight task. |
 | `gemcatch rm <ids...>` | Forgets tasks locally. `--remote` deletes them server-side too. |
 | `gemcatch prune` | Drops finished tasks older than `--days` (default 30). |
@@ -302,6 +306,8 @@ Statuses come straight from the API: `queued`, `in_progress`, `requires_action`,
 | `--file-search <store>` | `research`, `batch` | Let the agent search a File Search store. Repeatable. Needs `--agent`. |
 | `--no-web` | `research`, `batch` | Drop Google Search and URL Context, so the agent reads only what you gave it. Needs `--agent`. |
 | `--visualize` | `research`, `batch` | Let the agent draw charts; they're saved as image files. Needs `--agent`. |
+| `--webhook <url>` | `research`, `batch` | Send per-request dynamic `webhook_config.uris` notifications (repeatable; `https://` or localhost). |
+| `--webhook-meta <k=v>` | `research`, `batch` | Attach `webhook_config.user_metadata` key-value pairs to `--webhook` deliveries (repeatable). |
 | `--yes` | `research`, `batch`, `refine`, `approve`, `continue`, `watch` | Confirm the agent cost without asking. Required for `--agent` when stdin is not a TTY. |
 | `-s, --system <text>` | `research`, `batch` | Set a system instruction. |
 | `-f, --file <path>` | `research` | Read the prompt from a file. |
@@ -318,6 +324,10 @@ Statuses come straight from the API: `queued`, `in_progress`, `requires_action`,
 | `--separator <str>` | `batch` | Split the file on this delimiter line for multi-line prompts. |
 | `-i, --interval <s>` | `watch`, `daemon` | Poll rate in seconds; must be > 0. Default 10s for `watch`, 300s for `daemon`. |
 | `--exit-when-idle` | `daemon` | Stop once nothing is left in flight. |
+| `--listen <host:port>` | `daemon` | Bind a local HTTP webhook receiver (defaults host to `127.0.0.1`, e.g. `127.0.0.1:8788`). |
+| `--webhook-path <path>` | `daemon` | HTTP path for incoming webhook POSTs (default `/gemini-webhook`). |
+| `--webhook-secret <sec>` | `daemon` | Standard Webhooks signing secret (`whsec_...`) for static HMAC-SHA256 verification. |
+| `--webhook-audience <aud>` | `daemon` | Expected JWT `aud` claim for dynamic RS256 webhook verification. |
 | `--status <s>` | `list`, `export` | Only tasks in this status. |
 | `-n, --limit <n>` | `list` | Cap the rows (non-negative; `0` shows none). |
 | `--format <md\|json>` | `export` | Output format. Default `md`. |
@@ -722,7 +732,62 @@ gemcatch verify 8f3a1c04 --models gemini-4-neon --strict
 
 </details>
 
-<details><summary><strong>Environment variables (17 variables)</strong></summary>
+<a id="native-gemini-webhooks"></a>
+<details><summary><strong>Native Gemini Webhooks (<code>--webhook</code>, <code>gemcatch webhooks</code>, and push <code>daemon --listen</code>)</strong></summary>
+
+Gemini's Interactions API can push real-time notifications when background tasks reach `interaction.completed`, `interaction.failed`, `interaction.cancelled`, or `interaction.requires_action`. `gemcatch` supports both per-request dynamic webhooks (`--webhook`) and static project webhooks (`gemcatch webhooks`), paired with a zero-dependency push receiver built directly into `gemcatch daemon --listen` using Node 22's built-in `node:http` and `node:crypto`.
+
+#### Per-request dynamic webhooks
+
+Attach one or more callback URLs (and optional `user_metadata`) to any `research` or `batch` model or agent submission:
+
+```console
+$ gemcatch research "Audit Postgres 18 async I/O tradeoffs" \
+    --webhook https://hooks.example.com/gemini-webhook \
+    --webhook-meta team=infra --dry-run
+Webhook: https://hooks.example.com/gemini-webhook (team=infra)
+Would submit to gemini-helium: Audit Postgres 18 async I/O tradeoffs. Nothing submitted (--dry-run).
+```
+
+Webhook URLs must use `https://` (`http://127.0.0.1` and `http://localhost` are allowed with a warning for local development and testing). Credentials in URL userinfo, query strings, and fragments are masked as `***` everywhere outside the outbound API request, and callback URLs are intentionally excluded from `content_key` so memoized results remain reusable across endpoints.
+
+#### Static project webhooks (`gemcatch webhooks`)
+
+Manage project-level webhooks at `/v1beta/webhooks` without leaving the CLI:
+
+```bash
+# Register a static webhook (defaults to all four interaction.* events)
+gemcatch webhooks create https://hooks.example.com/gemini-webhook --name prod-daemon
+
+# List, inspect, update, rotate signing secret, or delete
+gemcatch webhooks list
+gemcatch webhooks get wh_12345
+gemcatch webhooks update wh_12345 --state disabled
+gemcatch webhooks rotate-secret wh_12345 --revocation revoke_previous_secrets_after_h24
+gemcatch webhooks delete wh_12345
+```
+
+Signing secrets (`new_signing_secret` on `create`, `secret` on `rotate-secret`) are returned by the API only once; save the value immediately into `GEMCATCH_WEBHOOK_SECRET`.
+
+#### Push-driven daemon (`gemcatch daemon --listen`)
+
+Run the daemon with `--listen` behind your reverse proxy or tunnel (such as `cloudflared` or Caddy) to capture results within milliseconds while keeping interval polling as a fallback safety net:
+
+```console
+$ GEMCATCH_WEBHOOK_SECRET=whsec_... gemcatch daemon --listen 127.0.0.1:8788 --interval 600 --json
+{"event":"start","interval_s":600,"db":"/home/you/.gemcatch/tasks.db","listen":"127.0.0.1:8788","webhook_path":"/gemini-webhook"}
+{"event":"update","id":"8f3a1c04","status":"completed","source":"webhook","error":null}
+```
+
+Security and reliability behavior:
+
+- **Fail-closed verification**: Every POST must pass either Standard Webhooks HMAC-SHA256 verification (`webhook-id`, `webhook-timestamp`, `webhook-signature` `v1,<b64>`, 300s replay tolerance, `crypto.timingSafeEqual`) or dynamic JWKS verification (RS256 JWT with `alg === 'RS256'`, `exp`/`aud` checks, and `kid` lookup with automatic single refresh on key rotation, plus Ed25519 `v1a` support). Unsigned, tampered, replayed, or wrong-secret requests receive HTTP `400` or `401` without touching SQLite or polling the API.
+- **Bounded and non-blocking**: Bodies larger than 256 KiB are rejected with HTTP `413`. Verified payloads receive an immediate HTTP `200 {"status":"received"}` ACK before an asynchronous, per-task deduplicated refresh fetches the interaction, caches the result, and releases its spend lease in SQLite.
+- **Graceful ignores and clean shutdown**: Unknown `interaction_id` values and non-interaction events (such as `batch.succeeded`) are ACKed with HTTP `200` and ignored safely. `SIGINT` and `SIGTERM` close the HTTP listener cleanly after in-flight refreshes finish.
+
+</details>
+
+<details><summary><strong>Environment variables (20 variables)</strong></summary>
 
 | Variable | Purpose |
 | --- | --- |
@@ -742,6 +807,9 @@ gemcatch verify 8f3a1c04 --models gemini-4-neon --strict
 | `GEMCATCH_LEASE_WAIT_MS` | Max time in ms for `research -w` to wait for a racing lease holder to attach a task ID. Default `15000`. |
 | `GEMCATCH_BASE_URL` | Override the API endpoint (proxy/gateway/testing). |
 | `GEMCATCH_FORCE_REST` | `1` bypasses the SDK and uses raw `fetch`. |
+| `GEMCATCH_WEBHOOK_SECRET` | Standard Webhooks signing secret (`whsec_...`) used by `gemcatch daemon --listen`. |
+| `GEMCATCH_WEBHOOK_AUDIENCE` | Expected JWT `aud` claim for dynamic webhook verification in `gemcatch daemon --listen`. |
+| `GEMCATCH_JWKS_URL` | Override the JWKS endpoint for dynamic webhook verification (default `https://generativelanguage.googleapis.com/.well-known/jwks.json`). |
 | `NO_COLOR` | Disable colour output. |
 
 </details>

@@ -16,6 +16,7 @@ const http = require('http');
 const os = require('os');
 const fs = require('fs');
 const path = require('path');
+const crypto = require('crypto');
 const zlib = require('zlib');
 const assert = require('assert');
 const { spawn } = require('child_process');
@@ -47,6 +48,7 @@ const HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'gemcatch-test-'));
 
 let seq = 0;
 let envSeq = 0;
+let webhookSeq = 0;
 let getHits = 0;
 let keyRejects = 0;
 let flaky503s = 0;
@@ -60,6 +62,8 @@ const envDownloadRequests = [];
 const envCreateRequests = [];
 const envUploadRequests = [];
 const flex503Counts = new Map();
+const webhookRequests = [];
+const mockWebhooks = new Map(); // id -> webhook resource
 const interactions = new Map(); // id -> {status, pollsLeft, text, model, system, agent, deleted}
 const envFiles = new Map(); // envId -> { files?: Record<string, Buffer|string>, rawTar?: Buffer }
 // Every create body exactly as it arrived, for the byte-level snapshots.
@@ -301,6 +305,108 @@ const server = http.createServer((req, res) => {
     return send(200, shown);
   }
 
+  // Static Webhooks API: /v1beta/webhooks
+  if (url === '/webhooks' || url.startsWith('/webhooks/')) {
+    const rotateMatch = /^\/webhooks\/([^/:]+):rotateSigningSecret$/.exec(url);
+    if (req.method === 'POST' && rotateMatch) {
+      let raw = '';
+      req.on('data', (c) => (raw += c));
+      req.on('end', () => {
+        const id = rotateMatch[1];
+        const parsed = raw ? JSON.parse(raw) : {};
+        webhookRequests.push({ method: 'POST', url, id, action: 'rotate', body: parsed });
+        const existing = mockWebhooks.get(id);
+        if (!existing) return send(404, { error: { code: 404, message: `Webhook ${id} not found.` } });
+        if (
+          parsed.revocation_behavior &&
+          !['revoke_previous_secrets_after_h24', 'revoke_previous_secrets_immediately'].includes(parsed.revocation_behavior)
+        ) {
+          return send(400, { error: { code: 400, message: `Invalid revocation_behavior: ${parsed.revocation_behavior}` } });
+        }
+        const secret = `whsec_${crypto.randomBytes(24).toString('base64')}`;
+        existing.signing_secrets = [{ truncated_secret: `...${secret.slice(-6)}` }];
+        return send(200, { secret });
+      });
+      return;
+    }
+
+    if (req.method === 'POST' && url === '/webhooks') {
+      let raw = '';
+      req.on('data', (c) => (raw += c));
+      req.on('end', () => {
+        const parsed = raw ? JSON.parse(raw) : {};
+        webhookRequests.push({ method: 'POST', url, body: parsed });
+        if (parsed.uri && /badwh/i.test(parsed.uri)) {
+          return send(400, { error: { code: 400, message: `Webhook URI rejected: ${parsed.uri}` } });
+        }
+        if (!parsed.uri || !Array.isArray(parsed.subscribed_events) || !parsed.subscribed_events.length) {
+          return send(400, { error: { code: 400, message: 'uri and subscribed_events are required.' } });
+        }
+        const id = `wh_${++webhookSeq}`;
+        const secret = `whsec_${crypto.randomBytes(24).toString('base64')}`;
+        const rec = {
+          id,
+          ...(parsed.name ? { name: parsed.name } : {}),
+          uri: parsed.uri,
+          state: 'enabled',
+          subscribed_events: parsed.subscribed_events,
+          create_time: new Date().toISOString(),
+          signing_secrets: [{ truncated_secret: `...${secret.slice(-6)}` }],
+        };
+        mockWebhooks.set(id, rec);
+        return send(200, { ...rec, new_signing_secret: secret });
+      });
+      return;
+    }
+
+    if (req.method === 'GET' && url === '/webhooks') {
+      const pageSize = query.get('page_size') ? Number(query.get('page_size')) : null;
+      webhookRequests.push({ method: 'GET', url, pageSize, pageToken: query.get('page_token') || null });
+      let list = [...mockWebhooks.values()];
+      if (pageSize && Number.isFinite(pageSize)) list = list.slice(0, pageSize);
+      return send(200, { webhooks: list });
+    }
+
+    const whIdMatch = /^\/webhooks\/([^/]+)$/.exec(url);
+    if (whIdMatch) {
+      const id = whIdMatch[1];
+      if (req.method === 'GET') {
+        webhookRequests.push({ method: 'GET', url, id });
+        const existing = mockWebhooks.get(id);
+        if (!existing) return send(404, { error: { code: 404, message: `Webhook ${id} not found.` } });
+        return send(200, existing);
+      }
+      if (req.method === 'PATCH') {
+        let raw = '';
+        req.on('data', (c) => (raw += c));
+        req.on('end', () => {
+          const parsed = raw ? JSON.parse(raw) : {};
+          const updateMask = query.get('update_mask') || null;
+          webhookRequests.push({ method: 'PATCH', url, id, updateMask, body: parsed });
+          const existing = mockWebhooks.get(id);
+          if (!existing) return send(404, { error: { code: 404, message: `Webhook ${id} not found.` } });
+          if (parsed.uri && /badwh/i.test(parsed.uri)) {
+            return send(400, { error: { code: 400, message: `Webhook URI rejected: ${parsed.uri}` } });
+          }
+          if (parsed.name !== undefined) existing.name = parsed.name;
+          if (parsed.uri !== undefined) existing.uri = parsed.uri;
+          if (parsed.state !== undefined) existing.state = parsed.state;
+          if (parsed.subscribed_events !== undefined) existing.subscribed_events = parsed.subscribed_events;
+          return send(200, existing);
+        });
+        return;
+      }
+      if (req.method === 'DELETE') {
+        webhookRequests.push({ method: 'DELETE', url, id });
+        if (!mockWebhooks.delete(id)) {
+          return send(404, { error: { code: 404, message: `Webhook ${id} not found.` } });
+        }
+        return send(200, {});
+      }
+    }
+    return send(404, { error: { code: 404, message: `Unknown webhook route: ${req.method} ${url}` } });
+  }
+
   const idPart = url.replace('/interactions', '').replace(/^\//, '');
 
   // create
@@ -461,6 +567,17 @@ const server = http.createServer((req, res) => {
       // A continuation names the interaction it follows. One the server can no
       // longer resolve -- dropped after the retention window -- is a 404, which
       // is exactly what an approve/followup of an expired turn must not walk into.
+      if (body.webhook_config !== undefined) {
+        assert(
+          body.webhook_config && Array.isArray(body.webhook_config.uris) && body.webhook_config.uris.length > 0,
+          'webhook_config must contain non-empty uris array'
+        );
+        if (body.webhook_config.uris.some((u) => /badwh/i.test(u))) {
+          return send(400, {
+            error: { code: 400, message: `Webhook unreachable: ${JSON.stringify(body.webhook_config)}` },
+          });
+        }
+      }
       if (body.previous_interaction_id !== undefined) {
         if (!interactions.has(body.previous_interaction_id)) {
           prevRejects += 1;
@@ -514,10 +631,15 @@ const server = http.createServer((req, res) => {
         status: initStatus,
         prompt,
         queuedLeft: /QUEUED/.test(prompt) ? 1 : 0,
-        // SLOW stays in_progress for a couple of polls; FAIL/FLAKY/EMPTY and the
-        // wedge cases resolve on the first successful one so both paths are
-        // reachable in a single `get`.
-        pollsLeft: /SLOW/.test(prompt) ? 2 : /FAIL|FLAKY|EMPTY|WATCHWEDGE|HARDFAIL/.test(prompt) ? 0 : 1,
+        // SLOW stays in_progress for a couple of polls; PUSH_ONLY waits until a test
+        // flips it completed for push webhook delivery; FAIL/FLAKY/EMPTY resolve immediately.
+        pollsLeft: /PUSH_ONLY/.test(prompt)
+          ? 999
+          : /SLOW/.test(prompt)
+            ? 2
+            : /FAIL|FLAKY|EMPTY|WATCHWEDGE|HARDFAIL/.test(prompt)
+              ? 0
+              : 1,
         // FAIL and EMPTY both complete with no text; only FAIL is an error.
         text: /FAIL|EMPTY/.test(prompt)
           ? ''
@@ -6202,6 +6324,639 @@ async function submit(prompt, args, extra) {
     assert.strictEqual(v13Stats.token_spend.estimated_usd, 0.225);
     assert.strictEqual(v13Stats.cost_quantiles.overall.usd.p50, 0.225);
     ok('v0.13.0 -> v0.14.0 additive schema migration preserves rows and defaults service_tier/observed_service_tier to NULL');
+  }
+
+  // --- Native Gemini Webhooks (--webhook, gemcatch webhooks, daemon --listen) ---
+  {
+    const webhooksMod = require('./webhooks');
+    const geminiMod = require('./gemini');
+
+    // Helpers for signing Standard Webhooks HMAC-SHA256, RS256 JWT, and Ed25519 v1a
+    const signHmac = (secret, id, ts, bodyStr) => {
+      const key = Buffer.from(secret.replace(/^whsec_/, ''), 'base64');
+      const sig = crypto.createHmac('sha256', key).update(`${id}.${ts}.${bodyStr}`).digest('base64');
+      return `v1,${sig}`;
+    };
+    const signRs256Jwt = (privateKey, header, payload) => {
+      const h = Buffer.from(JSON.stringify(header)).toString('base64url');
+      const p = Buffer.from(JSON.stringify(payload)).toString('base64url');
+      const sig = crypto.sign('RSA-SHA256', Buffer.from(`${h}.${p}`), privateKey).toString('base64url');
+      return `${h}.${p}.${sig}`;
+    };
+
+    // 1. Unit tests: verifyStaticWebhook
+    const rawSecretBytes = crypto.randomBytes(32);
+    const staticSecret = `whsec_${rawSecretBytes.toString('base64')}`;
+    const otherSecret = `whsec_${crypto.randomBytes(32).toString('base64')}`;
+    const sampleBody = JSON.stringify({
+      type: 'interaction.completed',
+      version: '1',
+      timestamp: '2026-12-28T15:00:00Z',
+      data: { id: 'int_static_1' },
+    });
+    const nowSec = Math.floor(Date.now() / 1000);
+    const goodHeaders = {
+      'webhook-id': 'msg_01',
+      'webhook-timestamp': String(nowSec),
+      'webhook-signature': signHmac(staticSecret, 'msg_01', nowSec, sampleBody),
+    };
+    assert.strictEqual(webhooksMod.verifyStaticWebhook(sampleBody, goodHeaders, staticSecret).valid, true);
+    // Multi-signature header during secret rotation (second v1 matches)
+    const rotatedHeaders = {
+      ...goodHeaders,
+      'webhook-signature': `${signHmac(otherSecret, 'msg_01', nowSec, sampleBody)} ${goodHeaders['webhook-signature']}`,
+    };
+    assert.strictEqual(webhooksMod.verifyStaticWebhook(sampleBody, rotatedHeaders, staticSecret).valid, true);
+    // Tampered body, wrong secret, stale timestamp, missing headers
+    assert.strictEqual(webhooksMod.verifyStaticWebhook(sampleBody + ' ', goodHeaders, staticSecret).valid, false);
+    assert.strictEqual(webhooksMod.verifyStaticWebhook(sampleBody, goodHeaders, otherSecret).valid, false);
+    const staleHeaders = {
+      'webhook-id': 'msg_02',
+      'webhook-timestamp': String(nowSec - 600),
+      'webhook-signature': signHmac(staticSecret, 'msg_02', nowSec - 600, sampleBody),
+    };
+    assert.strictEqual(webhooksMod.verifyStaticWebhook(sampleBody, staleHeaders, staticSecret).valid, false);
+    assert.strictEqual(webhooksMod.verifyStaticWebhook(sampleBody, { 'webhook-id': 'msg_03' }, staticSecret).valid, false);
+    // Truncated signature length must fail closed without throwing from timingSafeEqual
+    assert.strictEqual(
+      webhooksMod.verifyStaticWebhook(sampleBody, { ...goodHeaders, 'webhook-signature': 'v1,AAAA' }, staticSecret).valid,
+      false
+    );
+
+    // 2. Unit tests: verifyDynamicWebhook (RSA-2048 JWKS + kid rotation + Ed25519 v1a)
+    const rsa1 = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
+    const rsa2 = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
+    const ed1 = crypto.generateKeyPairSync('ed25519');
+    const jwkRsa1 = { ...rsa1.publicKey.export({ format: 'jwk' }), kid: 'rsa-k1', use: 'sig', alg: 'RS256' };
+    const jwkRsa2 = { ...rsa2.publicKey.export({ format: 'jwk' }), kid: 'rsa-k2', use: 'sig', alg: 'RS256' };
+    const jwkEd1 = { ...ed1.publicKey.export({ format: 'jwk' }), kid: 'ed-k1', use: 'sig', alg: 'EdDSA' };
+
+    let jwksKeys = [jwkRsa1, jwkEd1];
+    let jwksFetchCount = 0;
+    const jwksServer = http.createServer((req, res) => {
+      jwksFetchCount += 1;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ keys: jwksKeys }));
+    });
+    await new Promise((r) => jwksServer.listen(0, '127.0.0.1', r));
+    const jwksUrl = `http://127.0.0.1:${jwksServer.address().port}/.well-known/jwks.json`;
+
+    try {
+      webhooksMod.clearJwksCache();
+      const bodyHash = crypto.createHash('sha256').update(sampleBody).digest('hex');
+      const jwtOk = signRs256Jwt(
+        rsa1.privateKey,
+        { alg: 'RS256', typ: 'JWT', kid: 'rsa-k1' },
+        { iss: 'https://generativelanguage.googleapis.com', aud: 'https://hooks.example.com/gemini', exp: nowSec + 300, body_sha256: bodyHash }
+      );
+      const dynOk = await webhooksMod.verifyDynamicWebhook(
+        sampleBody,
+        { 'webhook-id': 'msg_dyn_1', 'webhook-timestamp': String(nowSec), 'webhook-signature': jwtOk },
+        { jwksUrl, audience: 'https://hooks.example.com/gemini' }
+      );
+      assert.strictEqual(dynOk.valid, true);
+      assert.strictEqual(dynOk.scheme, 'dynamic_rs256_jwt');
+      assert.strictEqual(jwksFetchCount, 1, 'JWKS fetched once and cached');
+
+      // Audience mismatch rejected
+      const dynBadAud = await webhooksMod.verifyDynamicWebhook(
+        sampleBody,
+        { 'webhook-signature': jwtOk },
+        { jwksUrl, audience: 'https://wrong.example.com' }
+      );
+      assert.strictEqual(dynBadAud.valid, false);
+      // Tampered body fails body_sha256 check, and empty body_sha256 must fail closed (not fall through)
+      const dynTamperBody = await webhooksMod.verifyDynamicWebhook(
+        sampleBody + 'x',
+        { 'webhook-signature': jwtOk },
+        { jwksUrl, audience: 'https://hooks.example.com/gemini' }
+      );
+      assert.strictEqual(dynTamperBody.valid, false);
+      const jwtEmptyHash = signRs256Jwt(
+        rsa1.privateKey,
+        { alg: 'RS256', kid: 'rsa-k1' },
+        { aud: 'https://hooks.example.com/gemini', exp: nowSec + 300, body_sha256: '' }
+      );
+      assert.strictEqual(
+        (await webhooksMod.verifyDynamicWebhook(sampleBody, { 'webhook-signature': jwtEmptyHash }, { jwksUrl })).valid,
+        false
+      );
+      // Expired JWT rejected
+      const jwtExpired = signRs256Jwt(
+        rsa1.privateKey,
+        { alg: 'RS256', kid: 'rsa-k1' },
+        { aud: 'https://hooks.example.com/gemini', exp: nowSec - 10 }
+      );
+      assert.strictEqual((await webhooksMod.verifyDynamicWebhook(sampleBody, { 'webhook-signature': jwtExpired }, { jwksUrl })).valid, false);
+      // alg=none rejected
+      const fakeNone = `${Buffer.from(JSON.stringify({ alg: 'none', kid: 'rsa-k1' })).toString('base64url')}.${Buffer.from(JSON.stringify({ exp: nowSec + 300 })).toString('base64url')}.sig`;
+      assert.strictEqual((await webhooksMod.verifyDynamicWebhook(sampleBody, { 'webhook-signature': fakeNone }, { jwksUrl })).valid, false);
+
+      // Unknown kid triggers ONE JWKS refetch after rotation
+      jwksKeys = [jwkRsa1, jwkRsa2, jwkEd1];
+      const jwtRotated = signRs256Jwt(
+        rsa2.privateKey,
+        { alg: 'RS256', kid: 'rsa-k2' },
+        { aud: 'https://hooks.example.com/gemini', exp: nowSec + 300, body_sha256: bodyHash }
+      );
+      const dynRot = await webhooksMod.verifyDynamicWebhook(
+        sampleBody,
+        { 'webhook-signature': jwtRotated },
+        { jwksUrl, audience: 'https://hooks.example.com/gemini' }
+      );
+      assert.strictEqual(dynRot.valid, true);
+      assert.strictEqual(dynRot.kid, 'rsa-k2');
+      assert.strictEqual(jwksFetchCount, 2, 'unknown kid refetched JWKS once');
+
+      // Ed25519 v1a dynamic signature verification
+      const edSig = crypto.sign(null, Buffer.from(`msg_ed_1.${nowSec}.${sampleBody}`, 'utf8'), ed1.privateKey).toString('base64');
+      const edOk = await webhooksMod.verifyDynamicWebhook(
+        sampleBody,
+        { 'webhook-id': 'msg_ed_1', 'webhook-timestamp': String(nowSec), 'webhook-signature': `v1a,${edSig}` },
+        { jwksUrl }
+      );
+      assert.strictEqual(edOk.valid, true);
+      assert.strictEqual(edOk.scheme, 'dynamic_ed25519');
+      const edTampered = await webhooksMod.verifyDynamicWebhook(
+        sampleBody + '!',
+        { 'webhook-id': 'msg_ed_1', 'webhook-timestamp': String(nowSec), 'webhook-signature': `v1a,${edSig}` },
+        { jwksUrl }
+      );
+      assert.strictEqual(edTampered.valid, false);
+
+      // 3. Unit tests: parseWebhookEnvelope, buildCreateBody, computeContentKey exclusion, DB index
+      for (const evType of ['interaction.completed', 'interaction.failed', 'interaction.cancelled', 'interaction.requires_action']) {
+        const parsed = webhooksMod.parseWebhookEnvelope(
+          JSON.stringify({ type: evType, version: '1', timestamp: '2026-12-28T15:00:00Z', data: { id: 'int_env_1' } })
+        );
+        assert.strictEqual(parsed.isInteractionEvent, true);
+        assert.strictEqual(parsed.interactionId, 'int_env_1');
+      }
+      const nonInt = webhooksMod.parseWebhookEnvelope(
+        JSON.stringify({ type: 'batch.succeeded', version: '1', timestamp: '2026-12-28T15:00:00Z', data: { id: 'batch_99' } })
+      );
+      assert.strictEqual(nonInt.isInteractionEvent, false);
+      assert.strictEqual(nonInt.interactionId, null);
+      assert.throws(() => webhooksMod.parseWebhookEnvelope('{bad json'), /not valid JSON/);
+      assert.throws(() => webhooksMod.parseWebhookEnvelope(JSON.stringify({ type: 'interaction.completed', data: {} })), /data\.id/);
+
+      const modelBody = geminiMod.buildCreateBody('hello', {
+        webhookConfig: { uris: ['https://hooks.example.com/a'], user_metadata: { team: 'infra' } },
+      });
+      assert.deepStrictEqual(modelBody.webhook_config, { uris: ['https://hooks.example.com/a'], user_metadata: { team: 'infra' } });
+      const agentBody = geminiMod.buildCreateBody('hello', {
+        agent: 'deep-research-preview-04-2026',
+        webhookConfig: { uris: ['https://hooks.example.com/b'] },
+      });
+      assert.deepStrictEqual(agentBody.webhook_config, { uris: ['https://hooks.example.com/b'] });
+      const plainBody = geminiMod.buildCreateBody('hello', {});
+      assert.strictEqual('webhook_config' in plainBody, false, 'plain create body omits webhook_config');
+
+      const ckA = geminiMod.computeContentKey({
+        prompt: 'Audit Postgres 18 async I/O tradeoffs',
+        model: 'gemini-4-hydrogen',
+        webhookConfig: { uris: ['https://hooks.example.com/one'] },
+      });
+      const ckB = geminiMod.computeContentKey({
+        prompt: 'Audit Postgres 18 async I/O tradeoffs',
+        model: 'gemini-4-hydrogen',
+        webhookConfig: { uris: ['https://hooks.example.com/two'], user_metadata: { env: 'prod' } },
+      });
+      assert.strictEqual(ckA, ckB, 'webhookConfig must NOT affect memoization content_key');
+
+      ok('webhooks.js verification (HMAC-SHA256, RS256 JWKS + kid rotation, Ed25519 v1a), envelope parsing, and content_key isolation verified');
+
+      // 4. CLI --webhook / --webhook-meta: dry-run, redaction, validation, research, batch, cache reuse
+      const whHome = path.join(HOME, 'webhooks-cli-home');
+      const dryHuman = await out(
+        [
+          'research',
+          'Audit Postgres 18 async I/O tradeoffs',
+          '--webhook',
+          'https://hooks.example.com/gemini-webhook',
+          '--webhook-meta',
+          'team=infra',
+          '--dry-run',
+        ],
+        { env: { GEMCATCH_HOME: whHome } }
+      );
+      assert(dryHuman.includes('Webhook: https://hooks.example.com/gemini-webhook (team=infra)'), dryHuman);
+      assert(dryHuman.includes('Nothing submitted (--dry-run).'), dryHuman);
+
+      const secretWhUrl = 'https://alice:SuperSecretPass99@hooks.example.com/cb?token=QuerySecretToken88#FragSecret77';
+      const dryMask = await out(['research', 'mask test', '--webhook', secretWhUrl, '--dry-run', '--json'], {
+        env: { GEMCATCH_HOME: whHome },
+      });
+      assert(!dryMask.includes('SuperSecretPass99'), 'password masked in dry-run JSON');
+      assert(!dryMask.includes('QuerySecretToken88'), 'query token masked in dry-run JSON');
+      assert(!dryMask.includes('FragSecret77'), 'fragment masked in dry-run JSON');
+      const dryMaskJson = JSON.parse(dryMask);
+      assert.strictEqual(dryMaskJson.webhook_config.uris[0], 'https://***:***@hooks.example.com/cb?***#***');
+
+      // Reject non-localhost http:// and orphan --webhook-meta
+      const badProto = await cli(['research', 'test', '--webhook', 'http://hooks.example.com/cb'], {
+        env: { GEMCATCH_HOME: whHome },
+      }).catch((e) => e);
+      assert.strictEqual(badProto.code, 1);
+      assert(/must use https:\/\//.test(badProto.stderr), badProto.stderr);
+
+      const orphanMeta = await cli(['research', 'test', '--webhook-meta', 'team=infra'], {
+        env: { GEMCATCH_HOME: whHome },
+      }).catch((e) => e);
+      assert.strictEqual(orphanMeta.code, 1);
+      assert(/requires at least one --webhook/.test(orphanMeta.stderr), orphanMeta.stderr);
+
+      // Localhost http:// allowed with warning on stderr
+      const localDry = await cli(['research', 'local test', '--webhook', 'http://127.0.0.1:8788/gemini-webhook', '--dry-run'], {
+        env: { GEMCATCH_HOME: whHome },
+      });
+      assert(/plain http:\/\/ on localhost/.test(localDry.stderr), localDry.stderr);
+
+      // API 400 error quoting webhook_config redacts query credentials
+      const badWhErr = await cli(
+        ['research', 'badwh test', '--webhook', 'https://badwh.example.com/cb?token=SuperSecretQuery999'],
+        { env: { GEMCATCH_HOME: whHome } }
+      ).catch((e) => e);
+      assert.strictEqual(badWhErr.code, 1);
+      assert(!badWhErr.stderr.includes('SuperSecretQuery999'), `error must redact webhook query token: ${badWhErr.stderr}`);
+
+      // Live submit with --webhook + --webhook-meta (model + agent + batch), plus memoization reuse across webhook URIs
+      const bodiesBefore = bodies.length;
+      const subWh = JSON.parse(
+        await out(
+          [
+            'research',
+            'Webhook memoize prompt',
+            '--webhook',
+            'https://hooks.example.com/one',
+            '--webhook',
+            'https://hooks.example.com/two',
+            '--webhook-meta',
+            'team=infra',
+            '--webhook-meta',
+            'env=prod',
+            '--json',
+          ],
+          { env: { GEMCATCH_HOME: whHome } }
+        )
+      );
+      const sentBody = JSON.parse(bodies[bodiesBefore]);
+      assert.deepStrictEqual(sentBody.webhook_config, {
+        uris: ['https://hooks.example.com/one', 'https://hooks.example.com/two'],
+        user_metadata: { team: 'infra', env: 'prod' },
+      });
+      // Complete task via get, then re-run same prompt with a DIFFERENT --webhook -> cache hit (0 spend)!
+      await out(['get', subWh.id], { env: { GEMCATCH_HOME: whHome } });
+      await out(['get', subWh.id], { env: { GEMCATCH_HOME: whHome } });
+      const cachedHit = JSON.parse(
+        await out(['research', 'Webhook memoize prompt', '--webhook', 'https://hooks.example.com/different', '--json'], {
+          env: { GEMCATCH_HOME: whHome },
+        })
+      );
+      assert.strictEqual(cachedHit.cached, true, 'memoized result reused across different --webhook URLs');
+      assert.strictEqual(cachedHit.id, subWh.id);
+
+      // Batch with --webhook
+      const batchFile = path.join(HOME, 'wh-batch.txt');
+      fs.writeFileSync(batchFile, 'Batch webhook prompt 1\nBatch webhook prompt 2\n');
+      const bodiesBeforeBatch = bodies.length;
+      const batchRes = JSON.parse(
+        await out(
+          ['batch', batchFile, '--webhook', 'https://hooks.example.com/batch-hook', '--webhook-meta', 'job=nightly', '--json'],
+          { env: { GEMCATCH_HOME: whHome } }
+        )
+      );
+      assert.strictEqual(batchRes.submitted.length, 2);
+      const batchWire = JSON.parse(bodies[bodiesBeforeBatch]);
+      assert.deepStrictEqual(batchWire.webhook_config, {
+        uris: ['https://hooks.example.com/batch-hook'],
+        user_metadata: { job: 'nightly' },
+      });
+      ok('CLI --webhook and --webhook-meta on research/batch, redaction, validation, and cache-key exclusion verified');
+
+      // 5. CLI gemcatch webhooks CRUD + rotate-secret
+      const whCreateRes = await cli(
+        ['webhooks', 'create', secretWhUrl, '--name', 'prod-hook', '--json'],
+        { env: { GEMCATCH_HOME: whHome } }
+      );
+      assert(/Save this signing secret now/.test(whCreateRes.stderr), 'create warns once about signing secret');
+      assert(!whCreateRes.stdout.includes('SuperSecretPass99'), 'create masks URL password');
+      assert(!whCreateRes.stdout.includes('QuerySecretToken88'), 'create masks URL query');
+      const createdWh = JSON.parse(whCreateRes.stdout);
+      assert(createdWh.id && createdWh.id.startsWith('wh_'));
+      assert(createdWh.new_signing_secret && createdWh.new_signing_secret.startsWith('whsec_'));
+      assert.deepStrictEqual(createdWh.subscribed_events, [
+        'interaction.completed',
+        'interaction.failed',
+        'interaction.cancelled',
+        'interaction.requires_action',
+      ]);
+
+      const listedWh = JSON.parse(await out(['webhooks', 'list', '--json'], { env: { GEMCATCH_HOME: whHome } }));
+      assert.strictEqual(listedWh.webhooks.length, 1);
+      assert.strictEqual(listedWh.webhooks[0].id, createdWh.id);
+      assert(!JSON.stringify(listedWh).includes('SuperSecretPass99'), 'list masks URL password');
+
+      const gotWh = JSON.parse(await out(['webhooks', 'get', createdWh.id, '--json'], { env: { GEMCATCH_HOME: whHome } }));
+      assert.strictEqual(gotWh.id, createdWh.id);
+      assert.strictEqual(gotWh.name, 'prod-hook');
+
+      const updatedWh = JSON.parse(
+        await out(
+          ['webhooks', 'update', createdWh.id, '--name', 'prod-hook-v2', '--state', 'disabled', '--events', 'interaction.completed,interaction.failed', '--json'],
+          { env: { GEMCATCH_HOME: whHome } }
+        )
+      );
+      assert.strictEqual(updatedWh.name, 'prod-hook-v2');
+      assert.strictEqual(updatedWh.state, 'disabled');
+      assert.deepStrictEqual(updatedWh.subscribed_events, ['interaction.completed', 'interaction.failed']);
+
+      const rotatedRes = await cli(
+        ['webhooks', 'rotate-secret', createdWh.id, '--revocation', 'revoke_previous_secrets_immediately', '--json'],
+        { env: { GEMCATCH_HOME: whHome } }
+      );
+      assert(/Save this signing secret now/.test(rotatedRes.stderr), 'rotate-secret warns once about signing secret');
+      const rotatedJson = JSON.parse(rotatedRes.stdout);
+      assert(rotatedJson.secret && rotatedJson.secret.startsWith('whsec_'));
+      const lastRotReq = webhookRequests.filter((r) => r.action === 'rotate').pop();
+      assert.strictEqual(lastRotReq.body.revocation_behavior, 'revoke_previous_secrets_immediately');
+
+      const deletedWh = JSON.parse(await out(['webhooks', 'delete', createdWh.id, '--json'], { env: { GEMCATCH_HOME: whHome } }));
+      assert.strictEqual(deletedWh.deleted, true);
+      const listAfterDel = JSON.parse(await out(['webhooks', 'list', '--json'], { env: { GEMCATCH_HOME: whHome } }));
+      assert.strictEqual(listAfterDel.webhooks.length, 0);
+      ok('CLI gemcatch webhooks CRUD (create, list, get, update, rotate-secret, delete) verified');
+
+      // 6. End-to-end push-driven gemcatch daemon --listen 127.0.0.1:0 -i 3600
+      const daemonHome = path.join(HOME, 'webhooks-daemon-home');
+      const taskA = JSON.parse(await out(['research', 'PUSH_ONLY task A static hmac', '--json'], { env: { GEMCATCH_HOME: daemonHome } }));
+      const taskB = JSON.parse(await out(['research', 'PUSH_ONLY task B dynamic rs256', '--json'], { env: { GEMCATCH_HOME: daemonHome } }));
+
+      // Verify idx_tasks_interaction_id index and active spend leases exist before push delivery
+      const preDb = new Database(path.join(daemonHome, 'tasks.db'));
+      const idxRow = preDb.prepare("SELECT name FROM sqlite_master WHERE type='index' AND name='idx_tasks_interaction_id'").get();
+      assert(idxRow, 'idx_tasks_interaction_id index exists in tasks.db');
+      const preLeases = preDb.prepare('SELECT task_id FROM spend_leases').all().map((r) => r.task_id);
+      assert(preLeases.includes(taskA.id) && preLeases.includes(taskB.id), 'spend leases active before push completion');
+      preDb.close();
+
+      // Reset JWKS server to only rsa-k1 before spawning daemon (we will rotate to rsa-k2 mid-run!)
+      jwksKeys = [jwkRsa1];
+
+      const daemonProc = spawn(
+        process.execPath,
+        [path.join(__dirname, 'index.js'), 'daemon', '--listen', '127.0.0.1:0', '-i', '3600', '--json'],
+        {
+          env: {
+            ...process.env,
+            GEMINI_API_KEY: 'TEST_KEY',
+            GEMCATCH_BASE_URL: `http://127.0.0.1:${server.address().port}/interactions`,
+            GEMCATCH_FORCE_REST: '1',
+            GEMCATCH_RPM: '0',
+            GEMCATCH_HOME: daemonHome,
+            GEMCATCH_WEBHOOK_SECRET: staticSecret,
+            GEMCATCH_WEBHOOK_AUDIENCE: 'https://hooks.example.com/gemini',
+            GEMCATCH_JWKS_URL: jwksUrl,
+          },
+          stdio: ['ignore', 'pipe', 'pipe'],
+        }
+      );
+
+      let daemonStderr = '';
+      let stdoutBuf = '';
+      const daemonEvents = [];
+      const eventWaiters = [];
+      daemonProc.stderr.on('data', (c) => (daemonStderr += c.toString('utf8')));
+      daemonProc.stdout.on('data', (c) => {
+        stdoutBuf += c.toString('utf8');
+        let nl;
+        while ((nl = stdoutBuf.indexOf('\n')) !== -1) {
+          const line = stdoutBuf.slice(0, nl).trim();
+          stdoutBuf = stdoutBuf.slice(nl + 1);
+          if (!line) continue;
+          const ev = JSON.parse(line);
+          daemonEvents.push(ev);
+          for (let i = eventWaiters.length - 1; i >= 0; i -= 1) {
+            if (eventWaiters[i].pred(ev)) {
+              const w = eventWaiters.splice(i, 1)[0];
+              w.resolve(ev);
+            }
+          }
+        }
+      });
+      const waitForEvent = (pred, timeoutMs = 5000) => {
+        const hit = daemonEvents.find(pred);
+        if (hit) return Promise.resolve(hit);
+        return new Promise((resolve, reject) => {
+          const timer = setTimeout(() => {
+            reject(new Error(`timed out waiting for daemon event; got: ${JSON.stringify(daemonEvents)} stderr: ${daemonStderr}`));
+          }, timeoutMs);
+          eventWaiters.push({
+            pred,
+            resolve: (ev) => {
+              clearTimeout(timer);
+              resolve(ev);
+            },
+          });
+        });
+      };
+
+      try {
+        const startEv = await waitForEvent((e) => e.event === 'start');
+        assert(startEv.listen && startEv.listen.startsWith('127.0.0.1:'), `daemon bound listen address: ${JSON.stringify(startEv)}`);
+        assert.strictEqual(startEv.webhook_path, '/gemini-webhook');
+        assert(!JSON.stringify(startEv).includes(staticSecret), 'daemon start event must never leak secret');
+        const hookUrl = `http://${startEv.listen}${startEv.webhook_path}`;
+
+        // Security & protocol rejection checks
+        const postHook = (body, headers = {}, targetUrl = hookUrl, method = 'POST') =>
+          fetch(targetUrl, {
+            method,
+            headers: { 'Content-Type': 'application/json', ...headers },
+            ...(method === 'POST' ? { body } : {}),
+          });
+
+        const payloadA = JSON.stringify({
+          type: 'interaction.completed',
+          version: '1',
+          timestamp: new Date().toISOString(),
+          data: { id: taskA.interaction_id },
+        });
+        const tNowSec = Math.floor(Date.now() / 1000);
+
+        // Unsigned POST -> 401
+        assert.strictEqual((await postHook(payloadA)).status, 401, 'unsigned POST rejected with 401');
+        // Wrong secret -> 401
+        assert.strictEqual(
+          (await postHook(payloadA, {
+            'webhook-id': 'rej_1',
+            'webhook-timestamp': String(tNowSec),
+            'webhook-signature': signHmac(otherSecret, 'rej_1', tNowSec, payloadA),
+          })).status,
+          401,
+          'wrong secret rejected with 401'
+        );
+        // Tampered body -> 401
+        assert.strictEqual(
+          (await postHook(payloadA + ' ', {
+            'webhook-id': 'rej_2',
+            'webhook-timestamp': String(tNowSec),
+            'webhook-signature': signHmac(staticSecret, 'rej_2', tNowSec, payloadA),
+          })).status,
+          401,
+          'tampered body rejected with 401'
+        );
+        // Stale timestamp (>300s) -> 401
+        const staleTs = tNowSec - 600;
+        assert.strictEqual(
+          (await postHook(payloadA, {
+            'webhook-id': 'rej_3',
+            'webhook-timestamp': String(staleTs),
+            'webhook-signature': signHmac(staticSecret, 'rej_3', staleTs, payloadA),
+          })).status,
+          401,
+          'stale timestamp rejected with 401'
+        );
+        // Wrong audience JWT -> 401
+        const badAudJwt = signRs256Jwt(
+          rsa1.privateKey,
+          { alg: 'RS256', kid: 'rsa-k1' },
+          { aud: 'https://wrong.example.com', exp: tNowSec + 300 }
+        );
+        assert.strictEqual(
+          (await postHook(payloadA, { 'webhook-signature': badAudJwt })).status,
+          401,
+          'wrong audience JWT rejected with 401'
+        );
+        // Body size cap (>256 KiB) -> 413
+        const hugeBody = 'x'.repeat(260 * 1024);
+        assert.strictEqual((await postHook(hugeBody)).status, 413, 'oversized payload rejected with 413');
+        // Wrong path / method
+        assert.strictEqual((await postHook(payloadA, {}, `http://${startEv.listen}/wrong`)).status, 404);
+        assert.strictEqual((await postHook('', {}, hookUrl, 'GET')).status, 405);
+        // Signed invalid JSON -> 400
+        const badJson = '{not-json';
+        assert.strictEqual(
+          (await postHook(badJson, {
+            'webhook-id': 'rej_4',
+            'webhook-timestamp': String(tNowSec),
+            'webhook-signature': signHmac(staticSecret, 'rej_4', tNowSec, badJson),
+          })).status,
+          400,
+          'signed invalid JSON rejected with 400'
+        );
+
+        // Unknown interaction_id and non-interaction event -> graceful 200 ACK, no crash
+        const unknownPayload = JSON.stringify({
+          type: 'interaction.completed',
+          version: '1',
+          timestamp: new Date().toISOString(),
+          data: { id: 'int_unknown_999' },
+        });
+        const unkRes = await postHook(unknownPayload, {
+          'webhook-id': 'ign_1',
+          'webhook-timestamp': String(tNowSec),
+          'webhook-signature': signHmac(staticSecret, 'ign_1', tNowSec, unknownPayload),
+        });
+        assert.strictEqual(unkRes.status, 200);
+        assert.deepStrictEqual(await unkRes.json(), { status: 'received' });
+
+        const batchEventPayload = JSON.stringify({
+          type: 'batch.succeeded',
+          version: '1',
+          timestamp: new Date().toISOString(),
+          data: { id: 'batch_42' },
+        });
+        const batchEvRes = await postHook(batchEventPayload, {
+          'webhook-id': 'ign_2',
+          'webhook-timestamp': String(tNowSec),
+          'webhook-signature': signHmac(staticSecret, 'ign_2', tNowSec, batchEventPayload),
+        });
+        assert.strictEqual(batchEvRes.status, 200);
+        assert.deepStrictEqual(await batchEvRes.json(), { status: 'received' });
+
+        // Live static HMAC delivery for task A (sub-second capture while -i 3600 sleeps!)
+        const itA = interactions.get(taskA.interaction_id);
+        itA.pollsLeft = 0;
+        const pushStartA = Date.now();
+        const hmacHeadersA = {
+          'webhook-id': 'live_a_1',
+          'webhook-timestamp': String(tNowSec),
+          'webhook-signature': signHmac(staticSecret, 'live_a_1', tNowSec, payloadA),
+        };
+        const [ackA1, ackA2] = await Promise.all([
+          postHook(payloadA, hmacHeadersA),
+          postHook(payloadA, hmacHeadersA),
+        ]);
+        assert.strictEqual(ackA1.status, 200);
+        assert.strictEqual(ackA2.status, 200);
+        const updA = await waitForEvent((e) => e.event === 'update' && e.id === taskA.id);
+        const elapsedA = Date.now() - pushStartA;
+        assert.strictEqual(updA.status, 'completed');
+        assert.strictEqual(updA.source, 'webhook');
+        assert.strictEqual(updA.error, null);
+        assert(elapsedA < 5000, `static webhook capture took ${elapsedA}ms (must happen immediately before 3600s poll)`);
+
+        // Live dynamic RS256 JWT delivery (with kid rotation to rsa-k2!) for task B
+        jwksKeys = [jwkRsa1, jwkRsa2];
+        const itB = interactions.get(taskB.interaction_id);
+        itB.pollsLeft = 0;
+        const payloadB = JSON.stringify({
+          type: 'interaction.completed',
+          version: '1',
+          timestamp: new Date().toISOString(),
+          data: { id: taskB.interaction_id },
+        });
+        const hashB = crypto.createHash('sha256').update(payloadB).digest('hex');
+        const jwtB = signRs256Jwt(
+          rsa2.privateKey,
+          { alg: 'RS256', typ: 'JWT', kid: 'rsa-k2' },
+          { aud: 'https://hooks.example.com/gemini', exp: tNowSec + 300, body_sha256: hashB }
+        );
+        const pushStartB = Date.now();
+        const ackB = await postHook(payloadB, {
+          'webhook-id': 'live_b_1',
+          'webhook-timestamp': String(tNowSec),
+          'webhook-signature': jwtB,
+        });
+        assert.strictEqual(ackB.status, 200);
+        assert.deepStrictEqual(await ackB.json(), { status: 'received' });
+        const updB = await waitForEvent((e) => e.event === 'update' && e.id === taskB.id);
+        const elapsedB = Date.now() - pushStartB;
+        assert.strictEqual(updB.status, 'completed');
+        assert.strictEqual(updB.source, 'webhook');
+        assert.strictEqual(updB.error, null);
+        assert(elapsedB < 5000, `dynamic RS256 webhook capture took ${elapsedB}ms`);
+
+        // Verify SQLite cached both results and released both spend leases
+        const postDb = new Database(path.join(daemonHome, 'tasks.db'));
+        const rowA = postDb.prepare('SELECT status, result FROM tasks WHERE id = ?').get(taskA.id);
+        const rowB = postDb.prepare('SELECT status, result FROM tasks WHERE id = ?').get(taskB.id);
+        assert.strictEqual(rowA.status, 'completed');
+        assert.strictEqual(rowA.result, ANSWER);
+        assert.strictEqual(rowB.status, 'completed');
+        assert.strictEqual(rowB.result, ANSWER);
+        const remainingLeases = postDb.prepare('SELECT * FROM spend_leases').all();
+        assert.strictEqual(remainingLeases.length, 0, 'both spend leases released upon webhook completion');
+        postDb.close();
+
+        // Shut down daemon cleanly
+        const exitPromise = new Promise((resolve) => daemonProc.once('close', (code) => resolve(code)));
+        daemonProc.kill('SIGTERM');
+        const exitCode = await exitPromise;
+        // On Windows, proc.kill('SIGTERM') terminates the child immediately; on POSIX it emits stop and exits 0.
+        if (process.platform !== 'win32') {
+          assert.strictEqual(exitCode, 0, `daemon exited cleanly on SIGTERM (code ${exitCode})`);
+          assert(daemonEvents.some((e) => e.event === 'stop'), 'daemon emitted stop event');
+        }
+        assert(!daemonStderr.includes(staticSecret), 'daemon stderr must never leak webhook secret');
+        ok(`push-driven daemon --listen (static HMAC in ${elapsedA}ms, dynamic RS256 JWKS rotation in ${elapsedB}ms, rejections, lease release) verified`);
+      } finally {
+        if (daemonProc.exitCode === null) daemonProc.kill();
+      }
+    } finally {
+      jwksServer.close();
+    }
   }
 
   server.close();

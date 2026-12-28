@@ -915,6 +915,12 @@ function sdkEnvironments() {
   return (c && c.environments) || null;
 }
 
+function sdkWebhooks() {
+  const c = sdkClient();
+  const w = c && c.webhooks;
+  return w && typeof w.create === 'function' && typeof w.list === 'function' ? w : null;
+}
+
 function environmentResourceName(envId) {
   const clean = String(envId || '').replace(/^\/+|\/+$/g, '');
   if (!clean) throw Object.assign(new Error('environment_id is required'), { code: 'BAD_ENVIRONMENT' });
@@ -1091,9 +1097,14 @@ function environmentUrls(env) {
   return env.sources.map((s) => s && s.source).filter((u) => /^https?:\/\//i.test(String(u || '')));
 }
 
+function webhookUrls(webhookConfig) {
+  if (!webhookConfig || !Array.isArray(webhookConfig.uris)) return [];
+  return webhookConfig.uris.filter((u) => /^https?:\/\//i.test(String(u || '')));
+}
+
 function redactMsg(msg, tools, attachments, extraUrls) {
   const urls = (attachments || []).map((a) => a.uri).filter(Boolean).concat(extraUrls || []);
-  return redactText(msg, tools, urls);
+  return redactText(msg, tools, urls).replace(/whsec_[A-Za-z0-9+/=_-]{8,}/g, '***');
 }
 
 function redactError(err, tools, attachments, extraUrls) {
@@ -1199,6 +1210,14 @@ function buildCreateBody(prompt, opts) {
   // continuation_token when resuming a requires_continuation hop).
   if (o.previousInteractionId) body.previous_interaction_id = o.previousInteractionId;
   if (o.continuationToken) body.continuation_token = o.continuationToken;
+  // Per-request dynamic webhooks (accepted on both model and agent background runs).
+  if (o.webhookConfig && Array.isArray(o.webhookConfig.uris) && o.webhookConfig.uris.length) {
+    const wh = { uris: o.webhookConfig.uris.slice() };
+    if (o.webhookConfig.user_metadata && Object.keys(o.webhookConfig.user_metadata).length) {
+      wh.user_metadata = { ...o.webhookConfig.user_metadata };
+    }
+    body.webhook_config = wh;
+  }
   return body;
 }
 
@@ -1215,8 +1234,8 @@ async function submit(prompt, opts) {
       return restRequest(REST_BASE, { method: 'POST', headers: restHeaders(), body: JSON.stringify(body) });
     });
   } catch (err) {
-    // A 400 can quote the request back; MCP header values are credentials.
-    throw redactError(err, o.tools, o.attachments, environmentUrls(o.environment));
+    // A 400 can quote the request back; MCP headers and webhook URLs may carry credentials.
+    throw redactError(err, o.tools, o.attachments, environmentUrls(o.environment).concat(webhookUrls(o.webhookConfig)));
   }
   return shape(res.body, { isAgent: !!o.agent, headers: res.headers });
 }
@@ -1296,7 +1315,7 @@ async function consumeResumableStream({ body, interactionId, lastEventId, isAgen
   let createdNotified = Boolean(currentId);
   let emptyPasses = 0;
   const stepsByIndex = new Map();
-  const envUrls = environmentUrls(body && body.environment);
+  const envUrls = environmentUrls(body && body.environment).concat(webhookUrls(body && body.webhook_config));
 
   for (;;) {
     let sawEventInPass = false;
@@ -1758,6 +1777,99 @@ async function downloadEnvironmentFiles(envId, opts) {
   });
 }
 
+// --- static webhooks API (/v1beta/webhooks) -------------------------------
+
+function normalizeWebhookId(id) {
+  const clean = String(id || '').trim().replace(/^webhooks\//, '');
+  if (!clean) throw Object.assign(new Error('webhook id is required'), { code: 'BAD_WEBHOOK' });
+  return clean;
+}
+
+async function callWebhook(sdkMethod, sdkArgs, restPath, restInit, redactUrls) {
+  try {
+    return await call(() => {
+      const api = sdkWebhooks();
+      if (api && typeof api[sdkMethod] === 'function') return api[sdkMethod](...sdkArgs);
+      return restJson(`${API_ROOT}/webhooks${restPath}`, { headers: restHeaders(), ...restInit });
+    });
+  } catch (err) {
+    throw redactError(err, null, null, redactUrls || []);
+  }
+}
+
+async function createWebhook(params) {
+  const p = params || {};
+  const body = {
+    uri: p.uri,
+    subscribed_events: p.subscribed_events || p.subscribedEvents || [],
+    ...(p.name ? { name: p.name } : {}),
+  };
+  return callWebhook('create', [body], '', { method: 'POST', body: JSON.stringify(body) }, p.uri ? [p.uri] : []);
+}
+
+async function listWebhooks(opts) {
+  const o = opts || {};
+  const pageSize = o.page_size != null ? o.page_size : o.pageSize;
+  const pageToken = o.page_token != null ? o.page_token : o.pageToken;
+  const req = {};
+  const qs = new URLSearchParams();
+  if (pageSize != null) {
+    req.page_size = pageSize;
+    qs.set('page_size', String(pageSize));
+  }
+  if (pageToken) {
+    req.page_token = pageToken;
+    qs.set('page_token', String(pageToken));
+  }
+  const query = qs.toString();
+  return callWebhook('list', [req], query ? `?${query}` : '', { method: 'GET' });
+}
+
+async function getWebhook(id) {
+  const cleanId = normalizeWebhookId(id);
+  return callWebhook('get', [cleanId], `/${encodeURIComponent(cleanId)}`, { method: 'GET' });
+}
+
+async function updateWebhook(id, params) {
+  const cleanId = normalizeWebhookId(id);
+  const p = params || {};
+  const body = {};
+  if (p.name !== undefined) body.name = p.name;
+  if (p.uri !== undefined) body.uri = p.uri;
+  if (p.state !== undefined) body.state = p.state;
+  const events = p.subscribed_events !== undefined ? p.subscribed_events : p.subscribedEvents;
+  if (events !== undefined) body.subscribed_events = events;
+  const updateMask = p.update_mask || p.updateMask || Object.keys(body).join(',');
+  const sdkParams = { ...body, ...(updateMask ? { update_mask: updateMask } : {}) };
+  const qs = updateMask ? `?update_mask=${encodeURIComponent(updateMask)}` : '';
+  return callWebhook(
+    'update',
+    [cleanId, sdkParams],
+    `/${encodeURIComponent(cleanId)}${qs}`,
+    { method: 'PATCH', body: JSON.stringify(body) },
+    p.uri ? [p.uri] : []
+  );
+}
+
+async function deleteWebhook(id) {
+  const cleanId = normalizeWebhookId(id);
+  await callWebhook('delete', [cleanId], `/${encodeURIComponent(cleanId)}`, { method: 'DELETE' });
+  return { deleted: true, id: cleanId };
+}
+
+async function rotateWebhookSecret(id, opts) {
+  const cleanId = normalizeWebhookId(id);
+  const o = opts || {};
+  const revocation = o.revocation_behavior || o.revocationBehavior;
+  const body = revocation ? { revocation_behavior: revocation } : {};
+  return callWebhook(
+    'rotateSigningSecret',
+    [cleanId, body],
+    `/${encodeURIComponent(cleanId)}:rotateSigningSecret`,
+    { method: 'POST', body: JSON.stringify(body) }
+  );
+}
+
 module.exports = {
   DEFAULT_MODEL,
   THINKING_LEVELS,
@@ -1797,6 +1909,7 @@ module.exports = {
   isAntigravityAgent,
   environmentResourceName,
   sdkEnvironments,
+  sdkWebhooks,
   createEnvironment,
   uploadEnvironmentFile,
   buildCreateBody,
@@ -1804,6 +1917,12 @@ module.exports = {
   submitStream,
   watchStream,
   downloadEnvironmentFiles,
+  createWebhook,
+  listWebhooks,
+  getWebhook,
+  updateWebhook,
+  deleteWebhook,
+  rotateWebhookSecret,
   upload,
   poll,
   cancel,
