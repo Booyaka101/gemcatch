@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.15.1] - 2027-01-01
+
+### Added
+
+- **Gemini Helium support in `ANTIGRAVITY_MODELS` (`gemini.js`, `test-offline.js`, `README.md`).**
+  - Added `gemini-helium` to `ANTIGRAVITY_MODELS` so `--agent antigravity --agent-model gemini-helium` is accepted instead of failing with `BAD_AGENT_MODEL` while keeping `DEFAULT_ANTIGRAVITY_MODEL` as `gemini-4-hydrogen`.
+  - Updated CLI `--agent-model` documentation and offline tests covering dry-run JSON, wire `agent_config`, and `resolveTaskCostUsd` for Antigravity Helium runs.
+
 ## [0.15.0] - 2026-12-28
 
 ### Added

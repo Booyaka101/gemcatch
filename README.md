@@ -287,7 +287,7 @@ Statuses come straight from the API: `queued`, `in_progress`, `requires_action`,
 | `--max-output-tokens <n>` | `research`, `batch`, `followup`, `continue` | Maximum output tokens (`1` to `1048576`). Values over `65536` enable multi-hop Long Decode. |
 | `--tier <tier>` | `research`, `batch`, `followup`, `continue` | Inference service tier for model runs: `standard` (1.0x), `flex` (0.5x paid rates, variable latency), or `priority` (1.8x paid rates). Default: `GEMCATCH_SERVICE_TIER` or `standard`. |
 | `-a, --agent <id>` | `research`, `batch` | Submit to a [research or coding agent](#research-agents) instead of a model. Mutually exclusive with `--model`. |
-| `--agent-model <id>` | `research`, `batch`, `followup` | Override model on `--agent antigravity` (`gemini-4-hydrogen`, `gemini-4-carbon`, `gemini-4-neon`, `gemini-3.8-flash`, `gemini-3.6-flash`, `gemini-3.5-flash-lite`). |
+| `--agent-model <id>` | `research`, `batch`, `followup` | Override model on `--agent antigravity` (`gemini-4-hydrogen`, `gemini-helium`, `gemini-4-carbon`, `gemini-4-neon`, `gemini-3.8-flash`, `gemini-3.6-flash`, `gemini-3.5-flash-lite`). |
 | `--env <remote\|id>` | `research`, `batch`, `followup` | Sandbox environment for Antigravity runs (`remote`, an existing `environment_id`, or `none`). |
 | `--seed <path\|url>` | `research`, `batch`, `followup` | Seed an Antigravity sandbox workspace from a local path or `https://` Git repository URL. |
 | `--seed-path <dir>` | `research`, `batch`, `followup` | Target directory inside the sandbox for `--seed` (default `/workspace`). |
@@ -562,7 +562,7 @@ $ gemcatch followup d12a4b01 "Use these updated fixtures" --seed ./fixtures/edge
 $ gemcatch seed d12a4b01 ./extra.json --path /workspace/tests --no-overwrite
 ```
 
-Use `--agent-model` to pick from `gemini-4-hydrogen` (default), `gemini-4-carbon`, `gemini-4-neon`, `gemini-3.8-flash`, `gemini-3.6-flash`, or `gemini-3.5-flash-lite` (deprecated `gemini-4-argon` maps to `gemini-4-carbon` with a notice on stderr). `--env` defaults to `remote` on new Antigravity runs (and can take an existing `environment_id` or `none`).
+Use `--agent-model` to pick from `gemini-4-hydrogen` (default), `gemini-helium`, `gemini-4-carbon`, `gemini-4-neon`, `gemini-3.8-flash`, `gemini-3.6-flash`, or `gemini-3.5-flash-lite` (deprecated `gemini-4-argon` maps to `gemini-4-carbon` with a notice on stderr). `--env` defaults to `remote` on new Antigravity runs (and can take an existing `environment_id` or `none`).
 
 Use `--seed <path|url>` with `--seed-path <sandbox-dir>` (default `/workspace`) to populate a sandbox before the first turn or add files onto an existing `--env <id>`:
 
