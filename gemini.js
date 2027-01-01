@@ -32,6 +32,7 @@ const DEFAULT_SERVICE_TIER = process.env.GEMCATCH_SERVICE_TIER
 // gemini-4-argon was deprecated on 2026-12-15 and maps to gemini-4-carbon.
 const ANTIGRAVITY_MODELS = Object.freeze([
   'gemini-4-hydrogen',
+  'gemini-helium',
   'gemini-4-carbon',
   'gemini-4-neon',
   'gemini-3.8-flash',

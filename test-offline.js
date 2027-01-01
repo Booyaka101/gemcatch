@@ -510,6 +510,7 @@ const server = http.createServer((req, res) => {
           if (cfg.model !== undefined) {
             const okModels = [
               'gemini-4-hydrogen',
+              'gemini-helium',
               'gemini-4-carbon',
               'gemini-4-neon',
               'gemini-3.8-flash',
@@ -3713,6 +3714,7 @@ async function submit(prompt, args, extra) {
     assert.strictEqual(sentFor('neon xhigh ok').json.model, 'gemini-4-neon');
     await cli(['research', 'flash 38 ok', '-m', 'gemini-3.8-flash', '--thinking-level', 'high'], { env: v09Env });
     assert.strictEqual(sentFor('flash 38 ok').json.model, 'gemini-3.8-flash');
+    assert.strictEqual(validateAgentModel('gemini-helium', 'antigravity-preview-09-2026'), 'gemini-helium');
     assert.strictEqual(validateAgentModel('gemini-4-neon', 'antigravity-preview-09-2026'), 'gemini-4-neon');
     assert.strictEqual(
       validateAgentModel('gemini-4-argon', 'antigravity-preview-09-2026', { quiet: true }),
@@ -3720,7 +3722,9 @@ async function submit(prompt, args, extra) {
       'deprecated gemini-4-argon maps to gemini-4-carbon'
     );
     assert.throws(() => validateAgentModel('gemini-9-unknown', 'antigravity-preview-09-2026'), /invalid --agent-model/);
-    assert.strictEqual(ANTIGRAVITY_MODELS.length, 6);
+    assert.strictEqual(ANTIGRAVITY_MODELS.length, 7);
+    assert.strictEqual(ANTIGRAVITY_MODELS[0], 'gemini-4-hydrogen', 'antigravity default model remains gemini-4-hydrogen');
+    assert(ANTIGRAVITY_MODELS.includes('gemini-helium'), 'gemini-helium allowed in ANTIGRAVITY_MODELS');
     assert(!ANTIGRAVITY_MODELS.includes('gemini-4-argon'), 'gemini-4-argon removed from displayed choices');
     ok('v0.10.0+ model matrix: xhigh restricted to hydrogen/neon, argon deprecated to carbon');
 
@@ -6025,7 +6029,35 @@ async function submit(prompt, args, extra) {
 
     // (1) Model catalog, thinking levels, service tier validation, and pricing unit tests
     assert.strictEqual(geminiMod.DEFAULT_MODEL, 'gemini-helium', 'DEFAULT_MODEL rolled forward to gemini-helium');
-    assert(!geminiMod.ANTIGRAVITY_MODELS.includes('gemini-helium'), 'ANTIGRAVITY_MODELS remains unchanged');
+    assert(geminiMod.ANTIGRAVITY_MODELS.includes('gemini-helium'), 'gemini-helium supported in ANTIGRAVITY_MODELS');
+    assert.strictEqual(geminiMod.DEFAULT_ANTIGRAVITY_MODEL, 'gemini-4-hydrogen', 'Antigravity default stays gemini-4-hydrogen');
+    assert.strictEqual(
+      geminiMod.validateAgentModel('gemini-helium', 'antigravity-preview-09-2026'),
+      'gemini-helium'
+    );
+    const agHeliumDry = JSON.parse(
+      await out(['research', 'antigravity helium dry-run', '-a', 'antigravity', '--agent-model', 'gemini-helium', '--dry-run', '--json'], {
+        env: { GEMCATCH_HOME: path.join(HOME, 'ag-helium') },
+      })
+    );
+    assert.strictEqual(agHeliumDry.agent, 'antigravity-preview-09-2026');
+    assert.strictEqual(agHeliumDry.agent_model, 'gemini-helium');
+    await cli(['research', 'antigravity helium run', '-a', 'antigravity', '--agent-model', 'gemini-helium', '--yes'], {
+      env: { GEMCATCH_HOME: path.join(HOME, 'ag-helium') },
+    });
+    assert.deepStrictEqual(sentFor('antigravity helium run').json.agent_config, {
+      type: 'antigravity',
+      model: 'gemini-helium',
+    });
+    assert.strictEqual(
+      geminiMod.resolveTaskCostUsd({
+        agent: 'antigravity-preview-09-2026',
+        agent_model: 'gemini-helium',
+        status: 'completed',
+        usage: { input_tokens: 1_000_000, output_tokens: 100_000, cached_tokens: 0 },
+      }),
+      2.25
+    );
     assert.deepStrictEqual(geminiMod.SERVICE_TIERS, ['standard', 'flex', 'priority']);
     assert.deepStrictEqual(geminiMod.MODEL_TOKEN_PRICES['gemini-helium'], {
       input: 1.5,
